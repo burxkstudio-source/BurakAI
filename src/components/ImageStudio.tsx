@@ -8,7 +8,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type {GeneratedImageItem} from '../types';
+import type {BanInfo, GeneratedImageItem} from '../types';
 import {COIN_COSTS} from '../types';
 import {loadGallery, saveGallery} from '../lib/storage';
 
@@ -17,6 +17,9 @@ interface ImageStudioProps {
   onConsumeSeedPrompt: () => void;
   coins: number;
   onSpendCoins: (amount: number) => boolean;
+  authToken: string;
+  onBanned: (ban: BanInfo) => void;
+  onUnauthorized: () => void;
 }
 
 const STYLES = [
@@ -35,6 +38,9 @@ export function ImageStudio({
   onConsumeSeedPrompt,
   coins,
   onSpendCoins,
+  authToken,
+  onBanned,
+  onUnauthorized,
 }: ImageStudioProps) {
   const [prompt, setPrompt] = useState('');
   const [stylePreset, setStylePreset] = useState(STYLES[1].id);
@@ -87,7 +93,10 @@ export function ImageStudio({
     try {
       const res = await fetch('/api/image/generate', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
         body: JSON.stringify({
           prompt: prompt.trim(),
           aspectRatio,
@@ -104,7 +113,17 @@ export function ImageStudio({
         error?: string;
         model?: string;
         aspectRatio?: string;
+        banned?: boolean;
+        ban?: BanInfo;
       };
+      if (res.status === 403 && data.banned && data.ban) {
+        onBanned(data.ban);
+        return;
+      }
+      if (res.status === 401) {
+        onUnauthorized();
+        return;
+      }
       if (!res.ok || !data.imageUrl) {
         throw new Error(data.error || 'Görsel oluşturulamadı.');
       }

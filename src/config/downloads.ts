@@ -22,13 +22,13 @@ export interface DownloadConfig {
 
 export const DOWNLOAD_LINKS: DownloadConfig = {
   android: {
-    url: '', // Örn: 'https://github.com/burakai/releases/latest/download/burakai-rebuilded.apk'
+    url: '', // Örn: 'https://github.com/burxkstudio-source/BurakAI/releases/download/v1/burakai_rebuilded.apk'
     version: 'Yakında · v2.0',
     sizeLabel: 'Android 8.0+',
     notes: 'Doğrudan APK kurulum paketi. Link eklendiğinde tek tıkla indirme aktif olur.',
   },
   windows: {
-    url: '', // Örn: 'https://github.com/burakai/releases/latest/download/burakai-rebuilded-setup.exe'
+    url: '', // Örn: 'https://github.com/burxkstudio-source/BurakAI/releases/download/v1/Burakai_rebuilded.exe'
     version: 'Yakında · v2.0',
     sizeLabel: 'Windows 10 / 11 (64-bit)',
     notes: 'Masaüstü kurulum dosyası. Link eklendiğinde doğrudan indirme aktif olur.',

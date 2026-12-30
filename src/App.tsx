@@ -2,6 +2,8 @@ import {useCallback, useEffect, useState} from 'react';
 import {Coins, Menu, Radio, Search, WifiOff} from 'lucide-react';
 import type {
   AppSettings,
+  AuthUser,
+  BanInfo,
   ChatMessage,
   Conversation,
   NavSection,
@@ -30,6 +32,9 @@ import {ImageStudio} from './components/ImageStudio';
 import {WebBuilder} from './components/WebBuilder';
 import {SettingsView} from './components/SettingsView';
 import {DownloadPage} from './components/DownloadPage';
+import {AuthScreen} from './components/AuthScreen';
+import {BannedScreen} from './components/BannedScreen';
+import {AdminPanel} from './components/AdminPanel';
 import {
   NotificationCenter,
   type AppNotification,
@@ -41,6 +46,7 @@ const SECTION_META: Record<NavSection, {title: string; subtitle: string}> = {
   game: {title: 'Yıldız Patlat', subtitle: 'Günlük kozmik yıldız ve Coin'},
   studio: {title: 'Resim Stüdyosu', subtitle: 'Görsel üretim ve düzenleme'},
   builder: {title: 'Web Oluşturucu', subtitle: 'Canlı HTML & Tailwind stüdyosu'},
+  admin: {title: 'Ban & Yönetim', subtitle: 'Cloudflare D1 kullanıcı, mesaj ve IP banları'},
   settings: {title: 'Ayarlar', subtitle: 'Havuz, görünüm ve profil'},
   download: {title: 'Uygulamayı İndir', subtitle: 'Android, PC ve Apple kurulum'},
 };
@@ -133,6 +139,18 @@ export default function App() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
 
+  // Session auth token is kept strictly in React memory (never persisted to localStorage)
+  const [authToken, setAuthToken] = useState<string>('');
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [activeBan, setActiveBan] = useState<BanInfo | null>(null);
+  const [needsFirstAdmin, setNeedsFirstAdmin] = useState(false);
+  const [storageMode, setStorageMode] = useState<'d1' | 'memory'>('memory');
+  const [providers, setProviders] = useState<{gemini: boolean; groq: boolean; openai: boolean}>({
+    gemini: false,
+    groq: false,
+    openai: false,
+  });
+
   const pushNotification = useCallback(
     (title: string, message?: string, tone: NoticeTone = 'info') => {
       const id = crypto.randomUUID();
@@ -189,35 +207,121 @@ export default function App() {
     saveProfile(profile);
   }, [profile]);
 
+  const fetchAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        storageMode?: 'd1' | 'memory';
+        banned?: boolean;
+        ban?: BanInfo | null;
+        needsFirstAdmin?: boolean;
+        providers?: {gemini: boolean; groq: boolean; openai: boolean};
+      };
+      if (data.storageMode) setStorageMode(data.storageMode);
+      if (typeof data.needsFirstAdmin === 'boolean') setNeedsFirstAdmin(data.needsFirstAdmin);
+      if (data.providers) setProviders(data.providers);
+      if (data.banned && data.ban) {
+        setActiveBan(data.ban);
+        setAuthToken('');
+        setAuthUser(null);
+      } else {
+        setActiveBan(null);
+      }
+    } catch {
+      // ignore network error during initial status probe
+    }
+  }, []);
+
   const fetchPoolStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/pool/status');
       if (!res.ok) return;
-      const data = (await res.json()) as {models?: PoolModelSnapshot[]};
+      const data = (await res.json()) as {
+        models?: PoolModelSnapshot[];
+        providers?: {gemini: boolean; groq: boolean; openai: boolean};
+        storageMode?: 'd1' | 'memory';
+      };
       if (Array.isArray(data.models) && data.models.length > 0) {
         setPoolModels(data.models);
       }
+      if (data.providers) setProviders(data.providers);
+      if (data.storageMode) setStorageMode(data.storageMode);
     } catch {
       // keep existing fallback snapshot
     }
   }, []);
 
+  const handleBanned = useCallback(
+    (ban: BanInfo) => {
+      setLiveSphereOpen(false);
+      setAuthToken('');
+      setAuthUser(null);
+      setActiveBan(ban);
+      pushNotification('Erişiminiz engellendi', ban.reason, 'warning');
+    },
+    [pushNotification]
+  );
+
+  const handleUnauthorized = useCallback(() => {
+    setLiveSphereOpen(false);
+    setAuthToken('');
+    setAuthUser(null);
+    setActiveSection('chat');
+    pushNotification('Oturum sona erdi', 'Lütfen yeniden giriş yap.', 'warning');
+  }, [pushNotification]);
+
+  const handleLogout = useCallback(async () => {
+    const tokenToRevoke = authToken;
+    setAuthToken('');
+    setAuthUser(null);
+    setActiveSection('chat');
+    setLiveSphereOpen(false);
+    if (tokenToRevoke) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${tokenToRevoke}`},
+        });
+      } catch {
+        // ignore
+      }
+    }
+    fetchAuthStatus();
+  }, [authToken, fetchAuthStatus]);
+
   const resetPool = useCallback(async () => {
+    if (!authToken) return;
     try {
-      const res = await fetch('/api/pool/reset', {method: 'POST'});
-      if (!res.ok) return;
-      const data = (await res.json()) as {models?: PoolModelSnapshot[]};
-      if (Array.isArray(data.models)) {
+      const res = await fetch('/api/pool/reset', {
+        method: 'POST',
+        headers: {Authorization: `Bearer ${authToken}`},
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        models?: PoolModelSnapshot[];
+        banned?: boolean;
+        ban?: BanInfo;
+      };
+      if (res.status === 403 && data.banned && data.ban) {
+        handleBanned(data.ban);
+        return;
+      }
+      if (res.ok && Array.isArray(data.models)) {
         setPoolModels(data.models);
       }
     } catch {
       // ignore
     }
-  }, []);
+  }, [authToken, handleBanned, handleUnauthorized]);
 
   useEffect(() => {
+    fetchAuthStatus();
     fetchPoolStatus();
-  }, [fetchPoolStatus]);
+  }, [fetchAuthStatus, fetchPoolStatus]);
 
   const activeConversation = conversations.find((c) => c.id === activeConversationId) ?? null;
 
@@ -300,6 +404,43 @@ export default function App() {
 
   const headerInfo = SECTION_META[activeSection];
 
+  if (activeBan && !showSplash) {
+    return (
+      <div className="relative h-[100dvh] w-full overflow-hidden bg-[#F8FAFD] text-slate-900">
+        <AmbientBackdrop intensity={settings.ambientEffects} />
+        <BannedScreen ban={activeBan} onRetryCheck={fetchAuthStatus} />
+      </div>
+    );
+  }
+
+  if (!authUser || !authToken) {
+    return (
+      <div className="relative h-[100dvh] w-full overflow-hidden bg-[#F8FAFD] text-slate-900">
+        {showSplash && <SplashScreen onDone={() => setShowSplash(false)} />}
+        <AmbientBackdrop intensity={settings.ambientEffects} />
+        <AuthScreen
+          needsFirstAdmin={needsFirstAdmin}
+          storageMode={storageMode}
+          onAuthenticated={(token, user) => {
+            setAuthToken(token);
+            setAuthUser(user);
+            setActiveBan(null);
+            setNeedsFirstAdmin(false);
+            fetchPoolStatus();
+            pushNotification(
+              `Hoş geldin, @${user.username}`,
+              user.role === 'admin'
+                ? 'Yönetici (admin) erişimin aktif.'
+                : 'burakai-rebuilded oturumun açıldı.',
+              'success'
+            );
+          }}
+          onBanned={handleBanned}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="relative flex h-[100dvh] w-full overflow-hidden bg-[#F8FAFD] text-slate-900">
       {showSplash && <SplashScreen onDone={() => setShowSplash(false)} />}
@@ -327,6 +468,8 @@ export default function App() {
             }
           }}
           profile={profile}
+          authUser={authUser}
+          onLogout={handleLogout}
           mobileOpen={mobileMenuOpen}
           onCloseMobile={() => setMobileMenuOpen(false)}
         />
@@ -412,6 +555,9 @@ export default function App() {
                 onNavigate={handleNavigate}
                 onOpenHtmlPreview={handleOpenHtmlPreview}
                 onNotify={pushNotification}
+                authToken={authToken}
+                onBanned={handleBanned}
+                onUnauthorized={handleUnauthorized}
               />
             )}
 
@@ -425,6 +571,9 @@ export default function App() {
                 onConsumeSeedPrompt={() => setSeedPrompt('')}
                 coins={coins}
                 onSpendCoins={handleSpendCoins}
+                authToken={authToken}
+                onBanned={handleBanned}
+                onUnauthorized={handleUnauthorized}
               />
             )}
 
@@ -438,6 +587,19 @@ export default function App() {
                 onSpendCoins={handleSpendCoins}
                 settings={settings}
                 onPoolUpdate={setPoolModels}
+                authToken={authToken}
+                onBanned={handleBanned}
+                onUnauthorized={handleUnauthorized}
+              />
+            )}
+
+            {activeSection === 'admin' && authUser.role === 'admin' && (
+              <AdminPanel
+                authToken={authToken}
+                currentUser={authUser}
+                onBanned={handleBanned}
+                onUnauthorized={handleUnauthorized}
+                onNotify={pushNotification}
               />
             )}
 
@@ -455,6 +617,8 @@ export default function App() {
                 onOpenStarGame={() => setActiveSection('game')}
                 onResetAllData={handleResetAllData}
                 onReplaySplash={() => setShowSplash(true)}
+                providers={providers}
+                storageMode={storageMode}
               />
             )}
 
@@ -469,6 +633,9 @@ export default function App() {
         settings={settings}
         coins={coins}
         onSpendCoins={handleSpendCoins}
+        authToken={authToken}
+        onBanned={handleBanned}
+        onUnauthorized={handleUnauthorized}
       />
 
       <NotificationCenter
@@ -486,6 +653,7 @@ export default function App() {
         }}
         onOpenLiveSphere={() => setLiveSphereOpen(true)}
         onReplaySplash={() => setShowSplash(true)}
+        isAdmin={authUser.role === 'admin'}
       />
 
       {!isOnline && (

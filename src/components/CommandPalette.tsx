@@ -9,6 +9,7 @@ import {
   Radio,
   Search,
   Settings,
+  ShieldAlert,
   Star,
   X,
 } from 'lucide-react';
@@ -21,6 +22,7 @@ interface CommandPaletteProps {
   onNewChat: () => void;
   onOpenLiveSphere: () => void;
   onReplaySplash: () => void;
+  isAdmin?: boolean;
 }
 
 export function CommandPalette({
@@ -30,6 +32,7 @@ export function CommandPalette({
   onNewChat,
   onOpenLiveSphere,
   onReplaySplash,
+  isAdmin = false,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(0);
@@ -43,11 +46,14 @@ export function CommandPalette({
       {id: 'game', label: 'Yıldız Patlat', hint: 'Coin kazan', icon: Star, run: () => onNavigate('game')},
       {id: 'studio', label: 'Resim Stüdyosu', hint: 'Görsel üret', icon: ImageIcon, run: () => onNavigate('studio')},
       {id: 'builder', label: 'Web Oluşturucu', hint: 'Canlı HTML üret', icon: Globe, run: () => onNavigate('builder')},
+      ...(isAdmin
+        ? [{id: 'admin', label: 'Ban & Yönetim', hint: 'Cloudflare D1', icon: ShieldAlert, run: () => onNavigate('admin')}]
+        : []),
       {id: 'settings', label: 'Ayarlar & Model Havuzu', hint: 'Tercihler', icon: Settings, run: () => onNavigate('settings')},
       {id: 'download', label: 'Uygulamayı İndir', hint: 'Android, PC & Apple', icon: Download, run: () => onNavigate('download')},
       {id: 'splash', label: 'Açılış Animasyonunu Oynat', hint: 'burakai-rebuilded', icon: Play, run: onReplaySplash},
     ],
-    [onNewChat, onOpenLiveSphere, onNavigate, onReplaySplash]
+    [onNewChat, onOpenLiveSphere, onNavigate, onReplaySplash, isAdmin]
   );
 
   const filtered = useMemo(() => {

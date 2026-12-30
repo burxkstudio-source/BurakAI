@@ -28,6 +28,8 @@ interface SettingsViewProps {
   onOpenStarGame: () => void;
   onResetAllData: () => void;
   onReplaySplash: () => void;
+  providers?: {gemini: boolean; groq: boolean; openai: boolean};
+  storageMode?: 'd1' | 'memory';
 }
 
 export function SettingsView({
@@ -43,6 +45,8 @@ export function SettingsView({
   onOpenStarGame,
   onResetAllData,
   onReplaySplash,
+  providers,
+  storageMode,
 }: SettingsViewProps) {
   const [tab, setTab] = useState<'pool' | 'appearance' | 'profile'>('pool');
   const [nameDraft, setNameDraft] = useState(profile.name);
@@ -158,6 +162,39 @@ export function SettingsView({
                 </div>
               </div>
 
+              {providers && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-900/[0.06] bg-slate-50/80 px-4 py-2.5 text-[12px]">
+                  <div className="flex flex-wrap items-center gap-4 font-semibold">
+                    {(
+                      [
+                        {label: 'Gemini', ok: providers.gemini},
+                        {label: 'Groq', ok: providers.groq},
+                        {label: 'OpenAI', ok: providers.openai},
+                      ] as const
+                    ).map((p) => (
+                      <span
+                        key={p.label}
+                        className={`inline-flex items-center gap-1.5 ${
+                          p.ok ? 'text-emerald-700' : 'text-slate-400'
+                        }`}
+                      >
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            p.ok ? 'bg-emerald-500' : 'bg-slate-300'
+                          }`}
+                        />
+                        {p.label}: {p.ok ? 'Aktif' : 'Anahtar Eklenmedi'}
+                      </span>
+                    ))}
+                  </div>
+                  {storageMode && (
+                    <span className="font-mono text-[11px] font-medium text-slate-500">
+                      Depolama: {storageMode === 'd1' ? 'Cloudflare D1' : 'Sunucu Belleği'}
+                    </span>
+                  )}
+                </div>
+              )}
+
               <div className="space-y-2.5">
                 {orderedModels.map((m, idx) => (
                   <div
@@ -171,6 +208,11 @@ export function SettingsView({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[14px] font-bold text-slate-900">{m.label}</span>
+                          {m.provider && (
+                            <span className="font-mono text-[10.5px] font-semibold uppercase text-sky-600">
+                              {m.provider}
+                            </span>
+                          )}
                           <span className="text-[11.5px] text-slate-500">
                             {m.tier} · {m.limitLabel}
                           </span>
@@ -190,17 +232,27 @@ export function SettingsView({
                     <div className="flex items-center gap-2.5">
                       <span
                         className={`inline-flex items-center gap-1.5 text-[12px] font-semibold ${
-                          m.stats.status === 'cooldown' ? 'text-amber-600' : 'text-emerald-600'
+                          m.stats.status === 'unconfigured'
+                            ? 'text-slate-400'
+                            : m.stats.status === 'cooldown'
+                              ? 'text-amber-600'
+                              : 'text-emerald-600'
                         }`}
                       >
                         <span
                           className={`status-dot ${
-                            m.stats.status === 'cooldown' ? 'bg-amber-500' : 'bg-emerald-500'
+                            m.stats.status === 'unconfigured'
+                              ? 'bg-slate-300'
+                              : m.stats.status === 'cooldown'
+                                ? 'bg-amber-500'
+                                : 'bg-emerald-500'
                           }`}
                         />
-                        {m.stats.status === 'cooldown'
-                          ? `Beklemede (${m.stats.remainingCooldownSec}s)`
-                          : 'Hazır'}
+                        {m.stats.status === 'unconfigured'
+                          ? 'Anahtar Yok'
+                          : m.stats.status === 'cooldown'
+                            ? `Beklemede (${m.stats.remainingCooldownSec}s)`
+                            : 'Hazır'}
                       </span>
                       <div className="flex items-center gap-1">
                         <button

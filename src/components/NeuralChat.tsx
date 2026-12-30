@@ -26,6 +26,7 @@ import {
 import type {
   AppSettings,
   Attachment,
+  BanInfo,
   ChatMessage,
   Conversation,
   GroundingSource,
@@ -51,6 +52,9 @@ interface NeuralChatProps {
   onNavigate: (section: NavSection, seedPrompt?: string) => void;
   onOpenHtmlPreview: (html: string) => void;
   onNotify?: (title: string, message?: string, tone?: NoticeTone) => void;
+  authToken: string;
+  onBanned: (ban: BanInfo) => void;
+  onUnauthorized: () => void;
 }
 
 const SLASH_COMMANDS = [
@@ -178,6 +182,9 @@ export function NeuralChat({
   onNavigate,
   onOpenHtmlPreview,
   onNotify,
+  authToken,
+  onBanned,
+  onUnauthorized,
 }: NeuralChatProps) {
   const [input, setInput] = useState('');
   const [useWebSearch, setUseWebSearch] = useState(false);
@@ -441,7 +448,10 @@ export function NeuralChat({
     try {
       const response = await fetch('/api/chat/stream', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
         signal: controller.signal,
         body: JSON.stringify({
           messages: historyForApi,
@@ -455,11 +465,28 @@ export function NeuralChat({
 
       if (!response.ok || !response.body) {
         if (response.status === 405) {
+          const isStaticShared = window.location.host.startsWith('ais-pre-');
+          const serverHdr = response.headers.get('server') || response.headers.get('x-burakai-backend') || 'statik';
+          const allowHdr = response.headers.get('allow');
           throw new Error(
-            'Sohbet sunucusuna ulaşılamadı (HTTP 405). Bu sayfa şu an yalnızca ön yüz (statik) olarak çalışıyor olabilir — canlı uygulama/Dev bağlantısından veya Node.js sunucusunu (npm start) başlatarak açmalısın.'
+            isStaticShared
+              ? `Paylaşılan statik önizleme (${window.location.host}) POST isteklerini kabul etmiyor (HTTP 405). Sohbet için canlı Dev bağlantısını açın veya Node.js sunucusunu çalıştırın.`
+              : `Sohbet sunucusuna ulaşılamadı (HTTP 405 · ${window.location.host} · ${serverHdr}${allowHdr ? ` · Allow: ${allowHdr}` : ''}). Bu ortamda /api/chat/stream POST isteği engelleniyor; canlı Node.js sunucusunun (server.ts) çalıştığından emin olun.`
           );
         }
-        const errData = (await response.json().catch(() => ({}))) as {error?: string};
+        const errData = (await response.json().catch(() => ({}))) as {
+          error?: string;
+          banned?: boolean;
+          ban?: BanInfo;
+        };
+        if (response.status === 403 && errData.banned && errData.ban) {
+          onBanned(errData.ban);
+          throw new Error(errData.error || 'Erişiminiz engellendi.');
+        }
+        if (response.status === 401) {
+          onUnauthorized();
+          throw new Error('Oturum süresi doldu, lütfen yeniden giriş yapın.');
+        }
         throw new Error(errData.error || `Sunucu hatası (${response.status})`);
       }
 
@@ -1075,10 +1102,11 @@ export function NeuralChat({
                             </div>
                           </button>
                           <div className="my-1.5 h-px bg-slate-900/[0.07]" />
-                          <div className="space-y-0.5">
+                          <div className="custom-scroll max-h-64 space-y-0.5 overflow-y-auto pr-0.5">
                             {poolModels.map((m, idx) => {
                               const TierIcon = idx === 0 ? Zap : idx === 1 ? Cpu : Shield;
                               const isCooldown = m.stats.status === 'cooldown';
+                              const isUnconfigured = m.stats.status === 'unconfigured';
                               return (
                                 <button
                                   key={m.id}
@@ -1091,7 +1119,7 @@ export function NeuralChat({
                                     settings.pinnedModelId === m.id
                                       ? 'bg-sky-50 text-slate-950'
                                       : 'text-slate-700 hover:bg-slate-900/[0.04]'
-                                  }`}
+                                  } ${isUnconfigured ? 'opacity-65' : ''}`}
                                 >
                                   <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900/[0.05] text-sky-700">
                                     <TierIcon className="h-3.5 w-3.5" />
@@ -1104,15 +1132,32 @@ export function NeuralChat({
                                       <span className="inline-flex shrink-0 items-center gap-1.5 text-[10.5px] font-semibold">
                                         <span
                                           className={`status-dot ${
-                                            isCooldown ? 'bg-amber-500' : 'bg-emerald-500'
+                                            isUnconfigured
+                                              ? 'bg-slate-300'
+                                              : isCooldown
+                                                ? 'bg-amber-500'
+                                                : 'bg-emerald-500'
                                           }`}
                                         />
-                                        <span className={isCooldown ? 'text-amber-600' : 'text-emerald-600'}>
-                                          {isCooldown ? `${m.stats.remainingCooldownSec}s` : 'Hazır'}
+                                        <span
+                                          className={
+                                            isUnconfigured
+                                              ? 'text-slate-400'
+                                              : isCooldown
+                                                ? 'text-amber-600'
+                                                : 'text-emerald-600'
+                                          }
+                                        >
+                                          {isUnconfigured
+                                            ? 'Anahtar Yok'
+                                            : isCooldown
+                                              ? `${m.stats.remainingCooldownSec}s`
+                                              : 'Hazır'}
                                         </span>
                                       </span>
                                     </div>
                                     <div className="mt-0.5 text-[11px] text-slate-500 line-clamp-1">
+                                      {m.provider ? `${m.provider.toUpperCase()} · ` : ''}
                                       {m.tier} · {m.limitLabel}
                                     </div>
                                   </div>

@@ -1,12 +1,16 @@
+export type ModelProvider = 'gemini' | 'groq' | 'openai';
+
 export interface PoolModelMeta {
   id: string;
   label: string;
+  provider: ModelProvider;
   tier: 'Birincil' | 'Yedek' | 'Kota Kalkanı';
   description: string;
   qualityRank: number;
   limitLabel: string;
   supportsSearch: boolean;
   supportsThinking: boolean;
+  supportsVision: boolean;
   defaultThinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
 }
 
@@ -24,37 +28,130 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
   {
     id: 'gemini-helium',
     label: 'Gemini Helium',
+    provider: 'gemini',
     tier: 'Birincil',
-    description: 'En dengeli kalite, hızlı yanıt ve yüksek günlük kullanım limiti.',
+    description: 'En dengeli kalite, görsel analiz ve yüksek günlük kullanım limiti.',
     qualityRank: 1,
     limitLabel: 'Yüksek Limit',
     supportsSearch: true,
     supportsThinking: true,
+    supportsVision: true,
     defaultThinkingLevel: 'low',
   },
   {
     id: 'gemini-4-hydrogen',
     label: 'Gemini 4 Hydrogen',
+    provider: 'gemini',
     tier: 'Yedek',
     description: 'Güçlü akıl yürütme, kodlama ve karmaşık analizler için akıllı yedek.',
     qualityRank: 2,
     limitLabel: 'Geniş Limit',
     supportsSearch: true,
     supportsThinking: true,
+    supportsVision: true,
     defaultThinkingLevel: 'low',
+  },
+  {
+    id: 'qwen/qwen3.8-27b',
+    label: 'Qwen 3.8 27B · Groq',
+    provider: 'groq',
+    tier: 'Birincil',
+    description: 'Ana model adayı — Groq üzerinde yüksek kalite, kodlama ve hızlı yanıt.',
+    qualityRank: 3,
+    limitLabel: 'Ana Aday · Hızlı',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
+  },
+  {
+    id: 'openai/gpt-oss-120b',
+    label: 'GPT-OSS 120B · Groq',
+    provider: 'groq',
+    tier: 'Yedek',
+    description: 'Güçlü alternatif — derin akıl yürütme ve karmaşık görevler için büyük model.',
+    qualityRank: 4,
+    limitLabel: 'Güçlü Alternatif',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
+  },
+  {
+    id: 'openai/gpt-oss-20b',
+    label: 'GPT-OSS 20B · Groq',
+    provider: 'groq',
+    tier: 'Yedek',
+    description: 'Yedek model — hızlı yanıt süresi ve dengeli kalite kapasitesi.',
+    qualityRank: 5,
+    limitLabel: 'Yedek · Hızlı',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
+  },
+  {
+    id: 'allam-2-7b',
+    label: 'ALLaM 2 7B · Groq',
+    provider: 'groq',
+    tier: 'Kota Kalkanı',
+    description: 'Ek alternatif — anlık yanıt ve kesintisiz kota koruması.',
+    qualityRank: 6,
+    limitLabel: 'Ek Alternatif',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
+  },
+  {
+    id: 'gpt-4.1-mini',
+    label: 'GPT-4.1 Mini · OpenAI',
+    provider: 'openai',
+    tier: 'Yedek',
+    description: 'OpenAI dengeli kodlama, metin ve görsel analiz desteği.',
+    qualityRank: 7,
+    limitLabel: 'Dengeli Limit',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: true,
+  },
+  {
+    id: 'gpt-4o-mini',
+    label: 'GPT-4o Mini · OpenAI',
+    provider: 'openai',
+    tier: 'Kota Kalkanı',
+    description: 'Hızlı, ekonomik ve görsel destekli OpenAI yedek modeli.',
+    qualityRank: 8,
+    limitLabel: 'Geniş Limit',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: true,
   },
   {
     id: 'gemini-3.5-flash-lite',
     label: 'Gemini 3.5 Flash Lite',
+    provider: 'gemini',
     tier: 'Kota Kalkanı',
     description: 'Kesintisiz sohbet için ultra hızlı ve en yüksek kota kapasiteli model.',
-    qualityRank: 3,
+    qualityRank: 9,
     limitLabel: 'Maksimum Limit',
     supportsSearch: true,
     supportsThinking: true,
+    supportsVision: true,
     defaultThinkingLevel: 'minimal',
   },
 ];
+
+export function isProviderConfigured(provider: ModelProvider): boolean {
+  if (provider === 'gemini') return Boolean(process.env.GEMINI_API_KEY?.trim());
+  if (provider === 'groq') return Boolean(process.env.GROQ_API_KEY?.trim());
+  if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY?.trim());
+  return false;
+}
+
+export function getProviderStatuses() {
+  return {
+    gemini: isProviderConfigured('gemini'),
+    groq: isProviderConfigured('groq'),
+    openai: isProviderConfigured('openai'),
+  };
+}
 
 const statsMap = new Map<string, PoolModelStats>();
 
@@ -83,12 +180,19 @@ export function getPoolSnapshot() {
   const now = Date.now();
   return DEFAULT_POOL_MODELS.map((model) => {
     const s = ensureStats(model.id);
+    const configured = isProviderConfigured(model.provider);
     const remainingCooldownSec = Math.max(0, Math.ceil((s.cooldownUntil - now) / 1000));
+    const status = !configured
+      ? 'unconfigured'
+      : remainingCooldownSec > 0
+        ? 'cooldown'
+        : 'ready';
     return {
       ...model,
+      configured,
       stats: {
         ...s,
-        status: remainingCooldownSec > 0 ? 'cooldown' : 'ready',
+        status,
         remainingCooldownSec,
       },
     };
@@ -112,48 +216,60 @@ export function resetPoolStats() {
 export function getOrderedCandidates(
   preferredOrder?: string[],
   pinnedModelId?: string | null,
-  autoFailover = true
+  autoFailover = true,
+  options?: {requireVision?: boolean}
 ): PoolModelMeta[] {
   const byId = new Map(DEFAULT_POOL_MODELS.map((m) => [m.id, m]));
+  const needVision = Boolean(options?.requireVision);
 
+  let ordered: PoolModelMeta[] = [];
   if (pinnedModelId && byId.has(pinnedModelId)) {
     const pinned = byId.get(pinnedModelId)!;
-    if (!autoFailover) {
-      return [pinned];
-    }
-    const rest = (preferredOrder ?? DEFAULT_POOL_MODELS.map((m) => m.id))
-      .filter((id) => id !== pinnedModelId && byId.has(id))
-      .map((id) => byId.get(id)!);
-    for (const m of DEFAULT_POOL_MODELS) {
-      if (m.id !== pinnedModelId && !rest.some((r) => r.id === m.id)) {
-        rest.push(m);
+    ordered.push(pinned);
+    if (autoFailover) {
+      for (const id of preferredOrder ?? DEFAULT_POOL_MODELS.map((m) => m.id)) {
+        const m = byId.get(id);
+        if (m && m.id !== pinnedModelId && !ordered.some((o) => o.id === m.id)) {
+          ordered.push(m);
+        }
+      }
+      for (const m of DEFAULT_POOL_MODELS) {
+        if (!ordered.some((o) => o.id === m.id)) {
+          ordered.push(m);
+        }
       }
     }
-    return [pinned, ...rest];
-  }
-
-  const ordered: PoolModelMeta[] = [];
-  if (preferredOrder && Array.isArray(preferredOrder)) {
-    for (const id of preferredOrder) {
-      const m = byId.get(id);
-      if (m && !ordered.some((o) => o.id === m.id)) {
+  } else {
+    if (preferredOrder && Array.isArray(preferredOrder)) {
+      for (const id of preferredOrder) {
+        const m = byId.get(id);
+        if (m && !ordered.some((o) => o.id === m.id)) {
+          ordered.push(m);
+        }
+      }
+    }
+    for (const m of DEFAULT_POOL_MODELS) {
+      if (!ordered.some((o) => o.id === m.id)) {
         ordered.push(m);
       }
     }
-  }
-  for (const m of DEFAULT_POOL_MODELS) {
-    if (!ordered.some((o) => o.id === m.id)) {
-      ordered.push(m);
+    if (!autoFailover) {
+      ordered = ordered.slice(0, 1);
     }
   }
 
-  if (!autoFailover) {
-    return ordered.slice(0, 1);
-  }
+  // Only attempt configured providers; fall back to full list if none configured so caller gets clear error
+  const configured = ordered.filter((m) => isProviderConfigured(m.provider));
+  const pool = configured.length > 0 ? configured : ordered;
+
+  // If image attachment is present, prioritize vision-capable models first
+  const capabilityFiltered = needVision
+    ? [...pool.filter((m) => m.supportsVision), ...pool.filter((m) => !m.supportsVision)]
+    : pool;
 
   const now = Date.now();
-  const ready = ordered.filter((m) => ensureStats(m.id).cooldownUntil <= now);
-  const cooling = ordered
+  const ready = capabilityFiltered.filter((m) => ensureStats(m.id).cooldownUntil <= now);
+  const cooling = capabilityFiltered
     .filter((m) => ensureStats(m.id).cooldownUntil > now)
     .sort((a, b) => ensureStats(a.id).cooldownUntil - ensureStats(b.id).cooldownUntil);
 
@@ -183,7 +299,7 @@ export function classifyError(err: unknown): {
 } {
   const raw = err instanceof Error ? err.message : String(err);
   const statusMatch = raw.match(/\b(400|401|403|404|408|429|500|502|503|504)\b/);
-  const errObj = err as { status?: number; code?: number };
+  const errObj = err as {status?: number; code?: number};
   const status =
     typeof errObj?.status === 'number'
       ? errObj.status
@@ -198,14 +314,26 @@ export function classifyError(err: unknown): {
     status === 429 ||
     lower.includes('resource_exhausted') ||
     lower.includes('quota') ||
-    lower.includes('rate limit');
+    lower.includes('rate limit') ||
+    lower.includes('too many requests');
   const isAuthError =
     status === 401 ||
     status === 403 ||
     lower.includes('api_key_invalid') ||
+    lower.includes('invalid_api_key') ||
     lower.includes('permission_denied') ||
     lower.includes('api key not valid');
-  const isNotFound = status === 404 || lower.includes('not_found');
+  const isNotFound =
+    status === 404 ||
+    lower.includes('not_found') ||
+    lower.includes('model_not_found') ||
+    lower.includes('decommissioned') ||
+    lower.includes('does not exist') ||
+    lower.includes('not supported');
+  const isModelBadRequest =
+    status === 400 ||
+    lower.includes('empty response') ||
+    lower.includes('boş yanıt');
   const isOverloaded =
     status === 500 ||
     status === 502 ||
@@ -216,8 +344,15 @@ export function classifyError(err: unknown): {
     lower.includes('timeout') ||
     lower.includes('fetch failed');
 
-  const retryable = !isAuthError && (isRateLimit || isOverloaded || isNotFound);
-  const cooldownMs = isRateLimit ? 30_000 : isNotFound ? 60_000 : isOverloaded ? 12_000 : 0;
+  // Fail over across all configured models (Gemini, Groq, OpenAI) before giving up
+  const retryable = isRateLimit || isOverloaded || isNotFound || isAuthError || isModelBadRequest;
+  const cooldownMs = isRateLimit
+    ? 30_000
+    : isNotFound || isAuthError
+      ? 60_000
+      : isOverloaded || isModelBadRequest
+        ? 12_000
+        : 0;
 
   return {
     status,

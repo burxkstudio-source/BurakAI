@@ -3,15 +3,17 @@ import {
   Download,
   Globe,
   Image as ImageIcon,
+  LogOut,
   MessageSquare,
   Plus,
   Search,
   Settings,
+  ShieldAlert,
   Star,
   Trash2,
   X,
 } from 'lucide-react';
-import type {Conversation, NavSection, UserProfile} from '../types';
+import type {AuthUser, Conversation, NavSection, UserProfile} from '../types';
 import {BrandMark} from './BrandMark';
 
 interface SidebarProps {
@@ -23,6 +25,8 @@ interface SidebarProps {
   onNewChat: () => void;
   onDeleteConversation: (id: string) => void;
   profile: UserProfile;
+  authUser: AuthUser | null;
+  onLogout: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -32,11 +36,13 @@ const NAV_ITEMS: Array<{
   label: string;
   icon: typeof MessageSquare;
   accent: string;
+  adminOnly?: boolean;
 }> = [
   {id: 'chat', label: 'Neural Chat', icon: MessageSquare, accent: 'text-sky-600'},
   {id: 'game', label: 'Yıldız Patlat', icon: Star, accent: 'text-amber-500'},
   {id: 'studio', label: 'Resim Stüdyosu', icon: ImageIcon, accent: 'text-violet-600'},
   {id: 'builder', label: 'Web Oluşturucu', icon: Globe, accent: 'text-emerald-600'},
+  {id: 'admin', label: 'Ban & Yönetim', icon: ShieldAlert, accent: 'text-rose-600', adminOnly: true},
   {id: 'settings', label: 'Ayarlar', icon: Settings, accent: 'text-slate-700'},
   {id: 'download', label: 'Uygulamayı İndir', icon: Download, accent: 'text-emerald-600'},
 ];
@@ -50,6 +56,8 @@ export function Sidebar({
   onNewChat,
   onDeleteConversation,
   profile,
+  authUser,
+  onLogout,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -65,14 +73,21 @@ export function Sidebar({
     );
   }, [conversations, searchQuery]);
 
-  const initials =
-    profile.name
-      .trim()
-      .split(/\s+/)
-      .map((p) => p[0])
-      .join('')
-      .slice(0, 2)
-      .toUpperCase() || 'B';
+  const visibleNavItems = NAV_ITEMS.filter(
+    (item) => !item.adminOnly || authUser?.role === 'admin'
+  );
+
+  const displayName = authUser ? `@${authUser.username}` : profile.name;
+  const displaySub = authUser
+    ? authUser.role === 'admin'
+      ? 'Yönetici Hesabı'
+      : 'Kullanıcı Hesabı'
+    : profile.email;
+
+  const initials = (authUser?.username || profile.name)
+    .trim()
+    .slice(0, 2)
+    .toUpperCase() || 'B';
 
   const sidebarContent = (
     <aside className="glass-sidebar flex h-full w-[274px] flex-col">
@@ -114,7 +129,7 @@ export function Sidebar({
 
       {/* Primary Animated Navigation */}
       <nav className="space-y-1 px-3" aria-label="Ana menü">
-        {NAV_ITEMS.map((item) => {
+        {visibleNavItems.map((item) => {
           const Icon = item.icon;
           const active = activeSection === item.id;
           return (
@@ -232,26 +247,43 @@ export function Sidebar({
         )}
       </div>
 
-      {/* User Profile Card */}
+      {/* User Profile & Logout Card */}
       <div className="border-t border-slate-900/[0.065] p-3">
-        <button
-          type="button"
-          onClick={() => {
-            onSelectSection('settings');
-            onCloseMobile();
-          }}
-          className="glass-card flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left"
-        >
-          <div className="relative z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 via-blue-600 to-violet-600 font-display text-[13px] font-bold text-white shadow-sm">
-            {initials}
-          </div>
-          <div className="relative z-10 min-w-0 flex-1">
-            <div className="truncate text-[13px] font-semibold text-slate-900">
-              {profile.name}
+        <div className="glass-card flex w-full items-center gap-2 rounded-xl px-2.5 py-2">
+          <button
+            type="button"
+            onClick={() => {
+              onSelectSection('settings');
+              onCloseMobile();
+            }}
+            className="relative z-10 flex min-w-0 flex-1 items-center gap-2.5 text-left"
+          >
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 via-blue-600 to-violet-600 font-display text-[13px] font-bold text-white shadow-sm">
+              {initials}
             </div>
-            <div className="truncate text-[11px] text-slate-500">{profile.email}</div>
-          </div>
-        </button>
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-mono text-[12.5px] font-bold text-slate-900">
+                {displayName}
+              </div>
+              <div
+                className={`truncate text-[11px] font-medium ${
+                  authUser?.role === 'admin' ? 'text-violet-600' : 'text-slate-500'
+                }`}
+              >
+                {displaySub}
+              </div>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="relative z-10 rounded-lg p-2 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+            title="Çıkış Yap"
+            aria-label="Çıkış Yap"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
+        </div>
       </div>
     </aside>
   );

@@ -1,0 +1,159 @@
+import type {ModelProvider} from './modelPool.ts';
+
+export interface OpenAiIncomingMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  attachments?: Array<{
+    mimeType: string;
+    data: string;
+    name?: string;
+  }>;
+}
+
+function getEndpointAndKey(provider: ModelProvider): {url: string; key: string} {
+  if (provider === 'groq') {
+    const key = process.env.GROQ_API_KEY?.trim() || '';
+    if (!key) throw new Error('401 GROQ_API_KEY tanımlı değil.');
+    return {url: 'https://api.groq.com/openai/v1/chat/completions', key};
+  }
+  const key = process.env.OPENAI_API_KEY?.trim() || '';
+  if (!key) throw new Error('401 OPENAI_API_KEY tanımlı değil.');
+  return {url: 'https://api.openai.com/v1/chat/completions', key};
+}
+
+function buildMessages(
+  systemInstruction: string,
+  messages: OpenAiIncomingMessage[],
+  includeVision: boolean
+) {
+  const out: Array<Record<string, unknown>> = [
+    {role: 'system', content: systemInstruction},
+  ];
+
+  const recent = messages.slice(-16);
+  recent.forEach((msg, idx) => {
+    const attachImages =
+      includeVision &&
+      msg.role === 'user' &&
+      Array.isArray(msg.attachments) &&
+      idx >= recent.length - 4 &&
+      msg.attachments.some((a) => a?.data && a?.mimeType?.startsWith('image/'));
+
+    if (attachImages) {
+      const parts: Array<Record<string, unknown>> = [];
+      if (msg.content?.trim()) {
+        parts.push({type: 'text', text: msg.content});
+      }
+      for (const att of msg.attachments ?? []) {
+        if (!att?.data || !att?.mimeType?.startsWith('image/')) continue;
+        const mime = att.mimeType === 'image/jpg' ? 'image/jpeg' : att.mimeType;
+        parts.push({
+          type: 'image_url',
+          image_url: {url: `data:${mime};base64,${att.data}`},
+        });
+      }
+      out.push({role: 'user', content: parts});
+    } else {
+      out.push({
+        role: msg.role === 'assistant' ? 'assistant' : 'user',
+        content: msg.content || ' ',
+      });
+    }
+  });
+
+  return out;
+}
+
+export async function* streamOpenAiCompat(params: {
+  provider: 'groq' | 'openai';
+  model: string;
+  systemInstruction: string;
+  messages: OpenAiIncomingMessage[];
+  includeVision: boolean;
+}): AsyncGenerator<string, void, unknown> {
+  const {url, key} = getEndpointAndKey(params.provider);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: params.model,
+      messages: buildMessages(params.systemInstruction, params.messages, params.includeVision),
+      stream: true,
+      temperature: 0.7,
+    }),
+  });
+
+  if (!res.ok || !res.body) {
+    const bodyText = await res.text().catch(() => '');
+    throw new Error(`${res.status} ${params.provider.toUpperCase()} hatası: ${bodyText.slice(0, 200)}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, {stream: true});
+
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      try {
+        const parsed = JSON.parse(payload) as {
+          choices?: Array<{delta?: {content?: string}}>;
+        };
+        const delta = parsed.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string' && delta.length > 0) {
+          yield delta;
+        }
+      } catch {
+        // Ignore partial/malformed SSE chunk
+      }
+    }
+  }
+}
+
+export async function generateOpenAiCompatText(params: {
+  provider: 'groq' | 'openai';
+  model: string;
+  systemInstruction: string;
+  userPrompt: string;
+}): Promise<string> {
+  const {url, key} = getEndpointAndKey(params.provider);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: params.model,
+      messages: [
+        {role: 'system', content: params.systemInstruction},
+        {role: 'user', content: params.userPrompt},
+      ],
+      stream: false,
+      temperature: 0.65,
+    }),
+  });
+
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => '');
+    throw new Error(`${res.status} ${params.provider.toUpperCase()} hatası: ${bodyText.slice(0, 200)}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{message?: {content?: string}}>;
+  };
+  return (data.choices?.[0]?.message?.content ?? '').trim();
+}

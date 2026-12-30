@@ -102,13 +102,24 @@ export function saveLastDailyBonus(ts: number) {
 
 export function loadSettings(): AppSettings {
   const stored = safeRead<Partial<AppSettings>>(KEYS.settings, {});
+  const allowedIds = new Set(DEFAULT_SETTINGS.preferredModelOrder);
+  const savedOrder = Array.isArray(stored.preferredModelOrder)
+    ? stored.preferredModelOrder.filter((id) => allowedIds.has(id))
+    : [];
+  const mergedOrder = [
+    ...savedOrder,
+    ...DEFAULT_SETTINGS.preferredModelOrder.filter((id) => !savedOrder.includes(id)),
+  ];
+  const pinnedModelId =
+    stored.pinnedModelId && allowedIds.has(stored.pinnedModelId)
+      ? stored.pinnedModelId
+      : null;
+
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
-    preferredModelOrder:
-      Array.isArray(stored.preferredModelOrder) && stored.preferredModelOrder.length > 0
-        ? stored.preferredModelOrder
-        : DEFAULT_SETTINGS.preferredModelOrder,
+    preferredModelOrder: mergedOrder,
+    pinnedModelId,
   };
 }
 

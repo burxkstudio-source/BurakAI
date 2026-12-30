@@ -15,7 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type {AppSettings, PoolModelSnapshot, SavedWebProject} from '../types';
+import type {AppSettings, BanInfo, PoolModelSnapshot, SavedWebProject} from '../types';
 import {COIN_COSTS} from '../types';
 import {loadWebProjects, saveWebProjects} from '../lib/storage';
 
@@ -28,6 +28,9 @@ interface WebBuilderProps {
   onSpendCoins: (amount: number) => boolean;
   settings: AppSettings;
   onPoolUpdate: (models: PoolModelSnapshot[]) => void;
+  authToken: string;
+  onBanned: (ban: BanInfo) => void;
+  onUnauthorized: () => void;
 }
 
 const TEMPLATES = [
@@ -46,6 +49,9 @@ export function WebBuilder({
   onSpendCoins,
   settings,
   onPoolUpdate,
+  authToken,
+  onBanned,
+  onUnauthorized,
 }: WebBuilderProps) {
   const [prompt, setPrompt] = useState('');
   const [currentHtml, setCurrentHtml] = useState('');
@@ -92,7 +98,10 @@ export function WebBuilder({
     try {
       const res = await fetch('/api/builder/generate', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
         body: JSON.stringify({
           prompt: text,
           currentHtml: currentHtml || undefined,
@@ -105,7 +114,17 @@ export function WebBuilder({
         label?: string;
         error?: string;
         pool?: PoolModelSnapshot[];
+        banned?: boolean;
+        ban?: BanInfo;
       };
+      if (res.status === 403 && data.banned && data.ban) {
+        onBanned(data.ban);
+        return;
+      }
+      if (res.status === 401) {
+        onUnauthorized();
+        return;
+      }
       if (data.pool) onPoolUpdate(data.pool);
       if (!res.ok || !data.html) {
         throw new Error(data.error || 'Sayfa oluşturulamadı.');

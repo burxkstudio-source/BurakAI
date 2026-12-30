@@ -4,7 +4,31 @@ export type NavSection =
   | 'studio'
   | 'builder'
   | 'download'
+  | 'admin'
   | 'settings';
+
+export type ModelProvider = 'gemini' | 'groq' | 'openai';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  role: 'admin' | 'user';
+  createdAt: number;
+  lastLoginAt: number | null;
+  lastIp: string | null;
+  isBanned: boolean;
+  banUntil: number | null;
+  banReason: string | null;
+}
+
+export interface BanInfo {
+  scope: 'ip' | 'user';
+  username: string | null;
+  ip: string | null;
+  reason: string;
+  banUntil: number | null;
+  remainingMs: number | null;
+}
 
 export interface Attachment {
   id: string;
@@ -46,12 +70,15 @@ export interface Conversation {
 export interface PoolModelSnapshot {
   id: string;
   label: string;
+  provider?: ModelProvider;
+  configured?: boolean;
   tier: 'Birincil' | 'Yedek' | 'Kota Kalkanı';
   description: string;
   qualityRank: number;
   limitLabel: string;
   supportsSearch: boolean;
   supportsThinking: boolean;
+  supportsVision?: boolean;
   stats: {
     requests: number;
     successes: number;
@@ -60,7 +87,7 @@ export interface PoolModelSnapshot {
     cooldownUntil: number;
     lastLatencyMs: number | null;
     lastError: string | null;
-    status: 'ready' | 'cooldown';
+    status: 'ready' | 'cooldown' | 'unconfigured';
     remainingCooldownSec: number;
   };
 }
@@ -118,6 +145,12 @@ export interface AppSettings {
 export const DEFAULT_MODEL_ORDER = [
   'gemini-helium',
   'gemini-4-hydrogen',
+  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'allam-2-7b',
+  'gpt-4.1-mini',
+  'gpt-4o-mini',
   'gemini-3.5-flash-lite',
 ];
 

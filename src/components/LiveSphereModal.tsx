@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {Mic, MicOff, PhoneOff, Radio, Send, Volume2, X} from 'lucide-react';
-import type {AppSettings} from '../types';
+import type {AppSettings, BanInfo} from '../types';
 import {COIN_COSTS} from '../types';
 
 interface LiveSphereModalProps {
@@ -9,6 +9,9 @@ interface LiveSphereModalProps {
   settings: AppSettings;
   coins?: number;
   onSpendCoins?: (amount: number) => boolean;
+  authToken: string;
+  onBanned: (ban: BanInfo) => void;
+  onUnauthorized: () => void;
 }
 
 type SphereState = 'idle' | 'connecting' | 'listening' | 'thinking' | 'speaking' | 'error';
@@ -80,6 +83,9 @@ export function LiveSphereModal({
   settings,
   coins,
   onSpendCoins,
+  authToken,
+  onBanned,
+  onUnauthorized,
 }: LiveSphereModalProps) {
   const [mode, setMode] = useState<'live' | 'pool'>('live');
   const [voice, setVoice] = useState('Zephyr');
@@ -483,7 +489,7 @@ export function LiveSphereModal({
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(
-        `${proto}//${window.location.host}/live?voice=${encodeURIComponent(voice)}`
+        `${proto}//${window.location.host}/live?voice=${encodeURIComponent(voice)}&token=${encodeURIComponent(authToken)}`
       );
       wsRef.current = ws;
 
@@ -510,6 +516,8 @@ export function LiveSphereModal({
             interrupted?: boolean;
             turnComplete?: boolean;
             error?: string;
+            banned?: boolean;
+            ban?: BanInfo;
           };
 
           if (msg.ready) {
@@ -566,6 +574,12 @@ export function LiveSphereModal({
               setState('listening');
             }
           } else if (msg.error) {
+            if (msg.banned && msg.ban) {
+              cleanupConnections();
+              onClose();
+              onBanned(msg.ban);
+              return;
+            }
             stateRef.current = 'error';
             setErrorMsg(msg.error);
             setState('error');
@@ -596,7 +610,7 @@ export function LiveSphereModal({
       }
       setState('error');
     }
-  }, [cleanupConnections, coins, onSpendCoins, stopAllAudio, voice]);
+  }, [authToken, cleanupConnections, coins, onBanned, onClose, onSpendCoins, stopAllAudio, voice]);
 
   const askViaPoolVoice = useCallback(
     async (spokenText: string) => {
@@ -628,7 +642,10 @@ export function LiveSphereModal({
       try {
         const res = await fetch('/api/chat/stream', {
           method: 'POST',
-          headers: {'Content-Type': 'application/json'},
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
           body: JSON.stringify({
             messages,
             systemInstruction:
@@ -639,11 +656,31 @@ export function LiveSphereModal({
         });
         if (!res.ok || !res.body) {
           if (res.status === 405) {
+            const isStaticShared = window.location.host.startsWith('ais-pre-');
             throw new Error(
-              'Sunucu /api/chat/stream için POST isteğini reddetti (405). Canlı Node.js sunucusu açık olan bağlantıyı kullan.'
+              isStaticShared
+                ? `Paylaşılan önizleme (${window.location.host}) POST isteklerini kabul etmiyor (405). Canlı Dev bağlantısından deneyin.`
+                : `Sunucu /api/chat/stream için POST isteğini reddetti (405 · ${window.location.host}). Canlı Node.js sunucusu açık olan bağlantıyı kullanın.`
             );
           }
-          throw new Error('Ses yanıtı alınamadı.');
+          const errData = (await res.json().catch(() => ({}))) as {
+            error?: string;
+            banned?: boolean;
+            ban?: BanInfo;
+          };
+          if (res.status === 403 && errData.banned && errData.ban) {
+            cleanupConnections();
+            onClose();
+            onBanned(errData.ban);
+            return;
+          }
+          if (res.status === 401) {
+            cleanupConnections();
+            onClose();
+            onUnauthorized();
+            return;
+          }
+          throw new Error(errData.error || 'Ses yanıtı alınamadı.');
         }
 
         const reader = res.body.getReader();
@@ -706,7 +743,7 @@ export function LiveSphereModal({
         setState('error');
       }
     },
-    [coins, onSpendCoins, settings.preferredModelOrder]
+    [authToken, cleanupConnections, coins, onBanned, onClose, onSpendCoins, onUnauthorized, settings.preferredModelOrder]
   );
 
   const startPoolListening = useCallback(() => {

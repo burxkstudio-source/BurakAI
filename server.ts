@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import express from 'express';
+import crypto from 'crypto';
+import express, {type Request, type Response, type NextFunction} from 'express';
 import http from 'http';
 import path from 'path';
 import {fileURLToPath} from 'url';
@@ -9,11 +10,54 @@ import {
   classifyError,
   getOrderedCandidates,
   getPoolSnapshot,
+  getProviderStatuses,
   recordAttempt,
   recordFailure,
   recordSuccess,
   resetPoolStats,
 } from './server/modelPool.ts';
+import {
+  generateOpenAiCompatText,
+  streamOpenAiCompat,
+} from './server/openaiCompat.ts';
+import {
+  countAdmins,
+  countUsers,
+  createSession,
+  createUser,
+  deleteMessageById,
+  deleteSession,
+  findUserById,
+  findUserByUsername,
+  getStorageMode,
+  listIpBans,
+  listMessages,
+  listUsers,
+  logMessage,
+  removeIpBan,
+  revokeSessionsForIp,
+  revokeSessionsForUser,
+  setUserBan,
+  updateUserLogin,
+  upsertIpBan,
+} from './server/d1.ts';
+import {
+  authenticateToken,
+  checkActiveIpBan,
+  checkActiveUserBan,
+  extractBearerToken,
+  extractClientIp,
+  generateSessionToken,
+  hashPassword,
+  hashSessionToken,
+  normalizeUsername,
+  sanitizePublicUser,
+  SESSION_TTL_MS,
+  validatePassword,
+  validateUsername,
+  verifyPassword,
+  type AuthResult,
+} from './server/auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,7 +65,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Lazy server-side Gemini clients (avoids boot warnings and reads runtime env)
+// Lazy server-side Gemini clients
 let cachedAi: GoogleGenAI | null = null;
 let cachedLiveAi: GoogleGenAI | null = null;
 
@@ -47,12 +91,56 @@ function getLiveAi(): GoogleGenAI {
 }
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({limit: '16mb'}));
 
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-BurakAI-Backend', 'express');
+  next();
+});
+
 app.options('/api/*', (_req, res) => {
-  res.setHeader('Allow', 'GET, POST, OPTIONS');
+  res.setHeader('Allow', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.status(204).end();
 });
+
+// Extend Express Request with authenticated user context
+interface AuthedRequest extends Request {
+  auth?: AuthResult;
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  try {
+    const ip = extractClientIp(req);
+    const token = extractBearerToken(req);
+    const result = await authenticateToken(token, ip);
+    if (!result.ok) {
+      res.status(result.status).json({
+        error: result.error,
+        banned: Boolean(result.ban),
+        ban: result.ban,
+      });
+      return;
+    }
+    req.auth = result.auth;
+    next();
+  } catch (err) {
+    console.error('[Auth] check failed:', err);
+    res.status(500).json({error: 'Kimlik doğrulama hatası.'});
+  }
+}
+
+async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  await requireAuth(req, res, () => {
+    if (req.auth?.user.role !== 'admin') {
+      res.status(403).json({error: 'Bu işlem için yönetici (admin) yetkisi gerekiyor.'});
+      return;
+    }
+    next();
+  });
+}
 
 const DEFAULT_SYSTEM_INSTRUCTION = `Sen burakai-rebuilded'sın — Burak Eren Kısa'nın sıfırdan yenileyerek geliştirdiği modern, hızlı, zeki ve samimi Türkçe yapay zeka çalışma alanı asistanısın.
 - Varsayılan olarak kullanıcının dilinde (Türkçe) doğal, akıcı ve net yanıtlar ver.
@@ -63,37 +151,413 @@ const DEFAULT_SYSTEM_INSTRUCTION = `Sen burakai-rebuilded'sın — Burak Eren K�
 function formatFriendlyError(err: unknown): string {
   const info = classifyError(err);
   if (info.isAuthError) {
-    return 'API anahtarı doğrulanamadı. Lütfen Settings > Secrets panelindeki GEMINI_API_KEY ayarını kontrol et.';
+    return 'API anahtarı doğrulanamadı. Lütfen Settings > Secrets panelindeki GEMINI_API_KEY, GROQ_API_KEY veya OPENAI_API_KEY ayarlarını kontrol et.';
   }
   if (info.isRateLimit) {
-    return 'Şu an model havuzundaki kotalar geçici olarak yoğun. Birkaç saniye içinde tekrar dene veya Ayarlar bölümünden faturalandırmalı bir anahtar bağla.';
+    return 'Şu an model havuzundaki kotalar geçici olarak yoğun. Birkaç saniye içinde tekrar dene veya ek sağlayıcı anahtarı (Groq / OpenAI) bağla.';
   }
   return `İstek tamamlanamadı: ${info.message.slice(0, 180)}`;
 }
 
-// Health & Model Pool endpoints
-app.get('/api/pool/status', (_req, res) => {
+function extractUrls(text: string): string[] {
+  const matches = text.match(/https?:\/\/[^\s)>"']+/gi);
+  return matches ? Array.from(new Set(matches)).slice(0, 5) : [];
+}
+
+function isConfiguredAdminUsername(username: string): boolean {
+  const configured = process.env.ADMIN_USERNAME?.trim().toLowerCase();
+  return Boolean(configured && configured === username);
+}
+
+// =========================================================================
+// AUTH & BAN CHECK ROUTES (Username + Password + IP Ban via Cloudflare D1)
+// =========================================================================
+
+app.get('/api/auth/status', async (req, res) => {
+  try {
+    const ip = extractClientIp(req);
+    const ipBan = await checkActiveIpBan(ip);
+    const totalUsers = await countUsers();
+    const adminExists = (await countAdmins()) > 0;
+    const hasConfiguredAdmin = Boolean(process.env.ADMIN_USERNAME?.trim());
+
+    res.json({
+      ok: true,
+      storageMode: getStorageMode(),
+      banned: Boolean(ipBan),
+      ban: ipBan,
+      needsFirstAdmin: !adminExists && !hasConfiguredAdmin,
+      totalUsers,
+      providers: getProviderStatuses(),
+    });
+  } catch (err) {
+    console.error('[Auth] status failed:', err);
+    res.status(500).json({error: 'Sunucu durumu alınamadı.'});
+  }
+});
+
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const ip = extractClientIp(req);
+    const ipBan = await checkActiveIpBan(ip);
+    if (ipBan) {
+      res.status(403).json({
+        error: 'IP adresiniz engellendiği için yeni hesap oluşturamazsınız.',
+        banned: true,
+        ban: ipBan,
+      });
+      return;
+    }
+
+    const username = normalizeUsername((req.body as {username?: unknown})?.username);
+    const password = (req.body as {password?: unknown})?.password;
+
+    const uErr = validateUsername(username);
+    if (uErr) {
+      res.status(400).json({error: uErr});
+      return;
+    }
+    const pErr = validatePassword(password);
+    if (pErr) {
+      res.status(400).json({error: pErr});
+      return;
+    }
+
+    const existing = await findUserByUsername(username);
+    if (existing) {
+      res.status(409).json({error: 'Bu kullanıcı adı zaten alınmış.'});
+      return;
+    }
+
+    const configuredAdmin = isConfiguredAdminUsername(username);
+    const hasConfiguredAdminEnv = Boolean(process.env.ADMIN_USERNAME?.trim());
+    const adminCount = await countAdmins();
+    const role: 'admin' | 'user' =
+      configuredAdmin || (!hasConfiguredAdminEnv && adminCount === 0) ? 'admin' : 'user';
+
+    const now = Date.now();
+    const userId = crypto.randomUUID();
+    const passwordHash = hashPassword(password as string);
+
+    const newUser = {
+      id: userId,
+      username,
+      password_hash: passwordHash,
+      role,
+      created_at: now,
+      last_login_at: now,
+      last_ip: ip,
+      is_banned: 0,
+      ban_until: null,
+      ban_reason: null,
+    };
+
+    await createUser(newUser);
+
+    const token = generateSessionToken();
+    await createSession({
+      token_hash: hashSessionToken(token),
+      user_id: userId,
+      username,
+      ip,
+      expires_at: now + SESSION_TTL_MS,
+      created_at: now,
+    });
+
+    res.status(201).json({
+      ok: true,
+      token,
+      user: sanitizePublicUser(newUser),
+      storageMode: getStorageMode(),
+    });
+  } catch (err) {
+    console.error('[Auth] register failed:', err);
+    res.status(500).json({error: 'Kayıt işlemi tamamlanamadı.'});
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const ip = extractClientIp(req);
+    const ipBan = await checkActiveIpBan(ip);
+    if (ipBan) {
+      res.status(403).json({
+        error: 'IP adresiniz engellendi.',
+        banned: true,
+        ban: ipBan,
+      });
+      return;
+    }
+
+    const username = normalizeUsername((req.body as {username?: unknown})?.username);
+    const password = (req.body as {password?: unknown})?.password;
+
+    if (!username || typeof password !== 'string') {
+      res.status(400).json({error: 'Kullanıcı adı ve şifre gereklidir.'});
+      return;
+    }
+
+    const user = await findUserByUsername(username);
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      res.status(401).json({error: 'Kullanıcı adı veya şifre hatalı.'});
+      return;
+    }
+
+    const userBan = await checkActiveUserBan(user);
+    if (userBan) {
+      res.status(403).json({
+        error: 'Hesabınız engellendi.',
+        banned: true,
+        ban: userBan,
+      });
+      return;
+    }
+
+    // Sync admin env override if configured
+    if (isConfiguredAdminUsername(user.username) && user.role !== 'admin') {
+      user.role = 'admin';
+    }
+
+    await updateUserLogin(user.id, ip);
+    user.last_login_at = Date.now();
+    user.last_ip = ip;
+
+    const now = Date.now();
+    const token = generateSessionToken();
+    await createSession({
+      token_hash: hashSessionToken(token),
+      user_id: user.id,
+      username: user.username,
+      ip,
+      expires_at: now + SESSION_TTL_MS,
+      created_at: now,
+    });
+
+    res.json({
+      ok: true,
+      token,
+      user: sanitizePublicUser(user),
+      storageMode: getStorageMode(),
+    });
+  } catch (err) {
+    console.error('[Auth] login failed:', err);
+    res.status(500).json({error: 'Giriş yapılamadı.'});
+  }
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   res.json({
     ok: true,
-    hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+    user: sanitizePublicUser(req.auth!.user),
+    storageMode: getStorageMode(),
+  });
+});
+
+app.post('/api/auth/logout', async (req, res) => {
+  try {
+    const token = extractBearerToken(req);
+    if (token) {
+      await deleteSession(hashSessionToken(token));
+    }
+    res.json({ok: true});
+  } catch {
+    res.json({ok: true});
+  }
+});
+
+// =========================================================================
+// ADMIN MODERATION & CLOUDFLARE D1 MANAGEMENT ROUTES
+// =========================================================================
+
+app.get('/api/admin/overview', requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const usernameFilter = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const [users, ipBans, messages] = await Promise.all([
+      listUsers(200),
+      listIpBans(200),
+      listMessages(180, usernameFilter),
+    ]);
+
+    res.json({
+      ok: true,
+      storageMode: getStorageMode(),
+      providers: getProviderStatuses(),
+      users: users.map(sanitizePublicUser),
+      ipBans: ipBans.map((b) => ({
+        ip: b.ip,
+        username: b.username,
+        banUntil: b.ban_until,
+        reason: b.ban_reason || 'Belirtilmedi',
+        createdAt: b.created_at,
+        createdBy: b.created_by,
+      })),
+      messages: messages.map((m) => ({
+        id: m.id,
+        userId: m.user_id,
+        username: m.username,
+        role: m.role,
+        content: m.content,
+        modelId: m.model_id,
+        provider: m.provider,
+        ip: m.ip,
+        createdAt: m.created_at,
+      })),
+    });
+  } catch (err) {
+    console.error('[Admin] overview failed:', err);
+    res.status(500).json({error: 'Yönetim verileri yüklenemedi.'});
+  }
+});
+
+app.post('/api/admin/ban', requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const {
+      userId,
+      username: rawUsername,
+      ip: rawIp,
+      durationHours,
+      permanent = false,
+      reason: rawReason,
+      alsoBanIp = true,
+    } = (req.body ?? {}) as {
+      userId?: string;
+      username?: string;
+      ip?: string;
+      durationHours?: number;
+      permanent?: boolean;
+      reason?: string;
+      alsoBanIp?: boolean;
+    };
+
+    const reason =
+      typeof rawReason === 'string' && rawReason.trim()
+        ? rawReason.trim().slice(0, 280)
+        : 'Platform kurallarına aykırı kullanım.';
+
+    const hours = Number(durationHours);
+    const banUntil = permanent
+      ? null
+      : Date.now() + Math.max(1, Math.min(24 * 365, Number.isFinite(hours) && hours > 0 ? hours : 24)) * 3_600_000;
+
+    let targetUser = null;
+    if (typeof userId === 'string' && userId.trim()) {
+      targetUser = await findUserById(userId.trim());
+    } else if (typeof rawUsername === 'string' && rawUsername.trim()) {
+      targetUser = await findUserByUsername(rawUsername);
+    }
+
+    if (targetUser && targetUser.id === req.auth!.user.id) {
+      res.status(400).json({error: 'Kendi yönetici hesabınızı engelleyemezsiniz.'});
+      return;
+    }
+
+    const now = Date.now();
+    if (targetUser) {
+      await setUserBan(targetUser.id, true, banUntil, reason);
+      await revokeSessionsForUser(targetUser.id);
+      if (alsoBanIp && targetUser.last_ip && targetUser.last_ip !== 'unknown') {
+        await upsertIpBan({
+          ip: targetUser.last_ip,
+          username: targetUser.username,
+          ban_until: banUntil,
+          ban_reason: reason,
+          created_at: now,
+          created_by: req.auth!.user.username,
+        });
+        await revokeSessionsForIp(targetUser.last_ip);
+      }
+    }
+
+    const cleanIp = typeof rawIp === 'string' ? rawIp.trim() : '';
+    if (cleanIp) {
+      await upsertIpBan({
+        ip: cleanIp,
+        username: targetUser?.username ?? null,
+        ban_until: banUntil,
+        ban_reason: reason,
+        created_at: now,
+        created_by: req.auth!.user.username,
+      });
+      await revokeSessionsForIp(cleanIp);
+    }
+
+    if (!targetUser && !cleanIp) {
+      res.status(400).json({error: 'Yasaklamak için bir kullanıcı veya IP adresi seçin.'});
+      return;
+    }
+
+    res.json({ok: true, banUntil, reason});
+  } catch (err) {
+    console.error('[Admin] ban failed:', err);
+    res.status(500).json({error: 'Ban işlemi uygulanamadı.'});
+  }
+});
+
+app.post('/api/admin/unban', requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const {userId, ip} = (req.body ?? {}) as {userId?: string; ip?: string};
+    if (typeof userId === 'string' && userId.trim()) {
+      const target = await findUserById(userId.trim());
+      if (target) {
+        await setUserBan(target.id, false, null, null);
+        if (target.last_ip) {
+          await removeIpBan(target.last_ip);
+        }
+      }
+    }
+    if (typeof ip === 'string' && ip.trim()) {
+      await removeIpBan(ip.trim());
+    }
+    res.json({ok: true});
+  } catch (err) {
+    console.error('[Admin] unban failed:', err);
+    res.status(500).json({error: 'Ban kaldırılamadı.'});
+  }
+});
+
+app.delete('/api/admin/messages/:id', requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const id = req.params.id;
+    if (!id) {
+      res.status(400).json({error: 'Mesaj kimliği eksik.'});
+      return;
+    }
+    await deleteMessageById(id);
+    res.json({ok: true});
+  } catch (err) {
+    console.error('[Admin] delete message failed:', err);
+    res.status(500).json({error: 'Mesaj silinemedi.'});
+  }
+});
+
+// =========================================================================
+// MODEL POOL STATUS & RESET
+// =========================================================================
+
+app.get('/api/pool/status', (_req, res) => {
+  const providers = getProviderStatuses();
+  res.json({
+    ok: true,
+    hasApiKey: providers.gemini || providers.groq || providers.openai,
+    providers,
+    storageMode: getStorageMode(),
     models: getPoolSnapshot(),
     timestamp: Date.now(),
   });
 });
 
-app.post('/api/pool/reset', (_req, res) => {
+app.post('/api/pool/reset', requireAuth, (_req, res) => {
   resetPoolStats();
   res.json({
     ok: true,
+    providers: getProviderStatuses(),
     models: getPoolSnapshot(),
   });
 });
 
-// Check if text contains any URL
-function extractUrls(text: string): string[] {
-  const matches = text.match(/https?:\/\/[^\s)>"']+/gi);
-  return matches ? Array.from(new Set(matches)).slice(0, 5) : [];
-}
+// =========================================================================
+// STREAMING NEURAL CHAT (Gemini + Groq + OpenAI Pool + D1 Logging + Ban Guard)
+// =========================================================================
 
 interface IncomingMessage {
   role: 'user' | 'assistant';
@@ -105,11 +569,12 @@ interface IncomingMessage {
   }>;
 }
 
-// Streaming Neural Chat endpoint with Model Pool cascade + Google Search & URL Context
-app.post('/api/chat/stream', async (req, res) => {
-  if (!process.env.GEMINI_API_KEY) {
+async function handleChatStream(req: AuthedRequest, res: Response) {
+  const providers = getProviderStatuses();
+  if (!providers.gemini && !providers.groq && !providers.openai) {
     res.status(500).json({
-      error: 'Sunucuda GEMINI_API_KEY tanımlı değil. Settings > Secrets panelinden ekleyebilirsin.',
+      error:
+        'Sunucuda tanımlı model API anahtarı bulunamadı. Settings > Secrets panelinden GEMINI_API_KEY, GROQ_API_KEY veya OPENAI_API_KEY ekleyebilirsin.',
     });
     return;
   }
@@ -135,46 +600,52 @@ app.post('/api/chat/stream', async (req, res) => {
     return;
   }
 
+  const auth = req.auth!;
   const lastUserMsg = messages[messages.length - 1];
   const detectedUrls = extractUrls(lastUserMsg?.content || '');
   const useUrlContext = detectedUrls.length > 0;
+  const hasImageAttachment = messages.some(
+    (m) =>
+      m.role === 'user' &&
+      Array.isArray(m.attachments) &&
+      m.attachments.some((a) => a?.data && a?.mimeType?.startsWith('image/'))
+  );
 
-  // Build stateless multi-turn input array (keep binary attachments on recent turns to prevent payload bloat)
+  // Persist user message to Cloudflare D1 (or server-side memory during preview)
+  if (lastUserMsg?.role === 'user' && lastUserMsg.content?.trim()) {
+    logMessage({
+      id: crypto.randomUUID(),
+      user_id: auth.user.id,
+      username: auth.user.username,
+      role: 'user',
+      content: lastUserMsg.content,
+      model_id: null,
+      provider: null,
+      ip: auth.ip,
+      created_at: Date.now(),
+    }).catch((e) => console.warn('[D1] user message log failed:', e));
+  }
+
+  // Build Gemini multi-turn input array
   const recentMessages = messages.slice(-16);
-  const inputSteps = recentMessages.map((msg, idx) => {
+  const geminiInputSteps = recentMessages.map((msg, idx) => {
     const contentBlocks: Array<Record<string, unknown>> = [];
     const includeBinary = idx >= recentMessages.length - 4;
     if (msg.role === 'user' && Array.isArray(msg.attachments) && includeBinary) {
       for (const att of msg.attachments) {
         if (!att?.data || !att?.mimeType) continue;
-        const normalizedMime =
-          att.mimeType === 'image/jpg' ? 'image/jpeg' : att.mimeType;
+        const normalizedMime = att.mimeType === 'image/jpg' ? 'image/jpeg' : att.mimeType;
         if (normalizedMime.startsWith('image/')) {
-          contentBlocks.push({
-            type: 'image',
-            mime_type: normalizedMime,
-            data: att.data,
-          });
+          contentBlocks.push({type: 'image', mime_type: normalizedMime, data: att.data});
         } else if (normalizedMime.startsWith('audio/')) {
-          contentBlocks.push({
-            type: 'audio',
-            mime_type: normalizedMime,
-            data: att.data,
-          });
+          contentBlocks.push({type: 'audio', mime_type: normalizedMime, data: att.data});
         } else if (normalizedMime === 'application/pdf') {
-          contentBlocks.push({
-            type: 'document',
-            mime_type: normalizedMime,
-            data: att.data,
-          });
+          contentBlocks.push({type: 'document', mime_type: normalizedMime, data: att.data});
         }
       }
     }
     if (msg.content && msg.content.trim().length > 0) {
-      contentBlocks.push({
-        type: 'text',
-        text: msg.content,
-      });
+      contentBlocks.push({type: 'text', text: msg.content});
     }
     if (contentBlocks.length === 0) {
       contentBlocks.push({type: 'text', text: ' '});
@@ -202,7 +673,9 @@ app.post('/api/chat/stream', async (req, res) => {
     clientClosed = true;
   });
 
-  const candidates = getOrderedCandidates(preferredOrder, pinnedModelId, autoFailover);
+  const candidates = getOrderedCandidates(preferredOrder, pinnedModelId, autoFailover, {
+    requireVision: hasImageAttachment,
+  });
   const effectiveSystem = systemInstruction?.trim()
     ? `${DEFAULT_SYSTEM_INSTRUCTION}\n\nEk Kullanıcı Talimatı:\n${systemInstruction.trim()}`
     : DEFAULT_SYSTEM_INSTRUCTION;
@@ -220,93 +693,89 @@ app.post('/api/chat/stream', async (req, res) => {
     sendEvent('meta', {
       model: candidate.id,
       label: candidate.label,
+      provider: candidate.provider,
       tier: candidate.tier,
       attempt: i + 1,
       totalCandidates: candidates.length,
       switchedFrom: switchedFrom.length > 0 ? switchedFrom : undefined,
-      searchEnabled: useWebSearch,
-      urlContextEnabled: useUrlContext,
+      searchEnabled: useWebSearch && candidate.supportsSearch,
+      urlContextEnabled: useUrlContext && candidate.provider === 'gemini',
     });
 
-    const tools: Array<Record<string, unknown>> = [];
-    if (useWebSearch && candidate.supportsSearch) {
-      tools.push({type: 'google_search'});
-    }
-    if (useUrlContext) {
-      tools.push({type: 'url_context'});
-    }
-
     let emittedAnyText = false;
+    let assistantFullText = '';
     const sources: Array<{url: string; title?: string}> = [];
     const seenUrls = new Set<string>();
 
     try {
-      const requestPayload: Record<string, unknown> = {
-        model: candidate.id,
-        input: inputSteps,
-        system_instruction: effectiveSystem,
-        stream: true,
-        store: false,
-      };
-      if (tools.length > 0) {
-        requestPayload.tools = tools;
-      }
-      if (candidate.defaultThinkingLevel && !useWebSearch) {
-        requestPayload.generation_config = {
-          thinking_level: candidate.defaultThinkingLevel,
+      if (candidate.provider === 'gemini') {
+        const tools: Array<Record<string, unknown>> = [];
+        if (useWebSearch && candidate.supportsSearch) {
+          tools.push({type: 'google_search'});
+        }
+        if (useUrlContext) {
+          tools.push({type: 'url_context'});
+        }
+
+        const requestPayload: Record<string, unknown> = {
+          model: candidate.id,
+          input: geminiInputSteps,
+          system_instruction: effectiveSystem,
+          stream: true,
+          store: false,
         };
-      }
+        if (tools.length > 0) {
+          requestPayload.tools = tools;
+        }
+        if (candidate.defaultThinkingLevel && !useWebSearch) {
+          requestPayload.generation_config = {
+            thinking_level: candidate.defaultThinkingLevel,
+          };
+        }
 
-      const ai = getAi();
-      const stream = (await ai.interactions.create(
-        requestPayload as unknown as Parameters<typeof ai.interactions.create>[0]
-      )) as unknown as AsyncIterable<Record<string, unknown>>;
+        const ai = getAi();
+        const stream = (await ai.interactions.create(
+          requestPayload as unknown as Parameters<typeof ai.interactions.create>[0]
+        )) as unknown as AsyncIterable<Record<string, unknown>>;
 
-      for await (const event of stream) {
-        if (clientClosed) break;
-        const evType = event.event_type as string | undefined;
+        for await (const event of stream) {
+          if (clientClosed) break;
+          const evType = event.event_type as string | undefined;
 
-        if (evType === 'step.delta') {
-          const delta = event.delta as {type?: string; text?: string; annotations?: Array<{type?: string; url?: string; title?: string}>} | undefined;
-          if (delta?.type === 'text' && delta.text) {
-            emittedAnyText = true;
-            sendEvent('delta', {text: delta.text});
-          }
-          if (delta?.annotations) {
-            for (const ann of delta.annotations) {
-              if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
-                seenUrls.add(ann.url);
-                sources.push({url: ann.url, title: ann.title});
-              }
+          if (evType === 'step.delta') {
+            const delta = event.delta as {
+              type?: string;
+              text?: string;
+              annotations?: Array<{type?: string; url?: string; title?: string}>;
+            } | undefined;
+            if (delta?.type === 'text' && delta.text) {
+              emittedAnyText = true;
+              assistantFullText += delta.text;
+              sendEvent('delta', {text: delta.text});
             }
-          }
-        } else if (evType === 'step.stop' || evType === 'interaction.completed') {
-          const step = event.step as {type?: string; content?: Array<{type?: string; annotations?: Array<{type?: string; url?: string; title?: string}>}>} | undefined;
-          if (step?.type === 'model_output' && Array.isArray(step.content)) {
-            for (const block of step.content) {
-              if (block.type === 'text' && Array.isArray(block.annotations)) {
-                for (const ann of block.annotations) {
-                  if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
-                    seenUrls.add(ann.url);
-                    sources.push({url: ann.url, title: ann.title});
-                  }
+            if (delta?.annotations) {
+              for (const ann of delta.annotations) {
+                if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
+                  seenUrls.add(ann.url);
+                  sources.push({url: ann.url, title: ann.title});
                 }
               }
             }
-          }
-          const completedInteraction = event.interaction as {
-            steps?: Array<{type?: string; content?: Array<{type?: string; annotations?: Array<{type?: string; url?: string; title?: string}>}>}>;
-          } | undefined;
-          if (completedInteraction?.steps) {
-            for (const s of completedInteraction.steps) {
-              if (s.type === 'model_output' && Array.isArray(s.content)) {
-                for (const block of s.content) {
-                  if (block.type === 'text' && Array.isArray(block.annotations)) {
-                    for (const ann of block.annotations) {
-                      if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
-                        seenUrls.add(ann.url);
-                        sources.push({url: ann.url, title: ann.title});
-                      }
+          } else if (evType === 'step.stop' || evType === 'interaction.completed') {
+            const step = event.step as {
+              type?: string;
+              content?: Array<{
+                type?: string;
+                annotations?: Array<{type?: string; url?: string; title?: string}>;
+              }>;
+            } | undefined;
+            if (step?.type === 'model_output' && Array.isArray(step.content)) {
+              for (const block of step.content) {
+                if (block.type === 'text' && Array.isArray(block.annotations)) {
+                  for (const ann of block.annotations) {
+                    if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
+                      seenUrls.add(ann.url);
+                      sources.push({url: ann.url, title: ann.title});
                     }
                   }
                 }
@@ -314,16 +783,51 @@ app.post('/api/chat/stream', async (req, res) => {
             }
           }
         }
+      } else {
+        // Groq or OpenAI streaming via OpenAI-compatible SSE
+        const stream = streamOpenAiCompat({
+          provider: candidate.provider,
+          model: candidate.id,
+          systemInstruction: effectiveSystem,
+          messages,
+          includeVision: candidate.supportsVision,
+        });
+
+        for await (const chunk of stream) {
+          if (clientClosed) break;
+          emittedAnyText = true;
+          assistantFullText += chunk;
+          sendEvent('delta', {text: chunk});
+        }
+      }
+
+      if (!assistantFullText.trim() && !clientClosed) {
+        throw new Error('Model boş yanıt döndürdü');
       }
 
       if (sources.length > 0) {
         sendEvent('sources', {sources});
       }
 
+      if (assistantFullText.trim()) {
+        logMessage({
+          id: crypto.randomUUID(),
+          user_id: auth.user.id,
+          username: auth.user.username,
+          role: 'assistant',
+          content: assistantFullText,
+          model_id: candidate.id,
+          provider: candidate.provider,
+          ip: auth.ip,
+          created_at: Date.now(),
+        }).catch((e) => console.warn('[D1] assistant message log failed:', e));
+      }
+
       recordSuccess(candidate.id, Date.now() - startTime);
       sendEvent('done', {
         model: candidate.id,
         label: candidate.label,
+        provider: candidate.provider,
         tier: candidate.tier,
         latencyMs: Date.now() - startTime,
         switchedFrom: switchedFrom.length > 0 ? switchedFrom : undefined,
@@ -334,10 +838,11 @@ app.post('/api/chat/stream', async (req, res) => {
     } catch (err) {
       lastError = err;
       const info = recordFailure(candidate.id, err);
-      console.warn(`[ModelPool] ${candidate.id} failed (${info.status}): ${info.message.slice(0, 140)}`);
+      console.warn(
+        `[ModelPool] ${candidate.provider}/${candidate.id} failed (${info.status}): ${info.message.slice(0, 140)}`
+      );
 
       if (emittedAnyText) {
-        // Already streamed partial text — don't silently restart mid-sentence
         sendEvent('error', {
           message: formatFriendlyError(err),
           pool: getPoolSnapshot(),
@@ -354,7 +859,7 @@ app.post('/api/chat/stream', async (req, res) => {
       sendEvent('model_switch', {
         from: candidate.id,
         fromLabel: candidate.label,
-        reason: info.isRateLimit ? 'Kota yoğunluğu' : 'Geçici hata',
+        reason: info.isRateLimit ? 'Kota yoğunluğu' : info.isAuthError ? 'Anahtar hatası' : 'Geçici hata',
         nextLabel: candidates[i + 1].label,
       });
     }
@@ -370,8 +875,10 @@ app.post('/api/chat/stream', async (req, res) => {
   if (!res.writableEnded) {
     res.end();
   }
-});
+}
 
+app.post('/api/chat/stream', requireAuth, handleChatStream);
+app.post('/api/chat', requireAuth, handleChatStream);
 app.all('/api/chat/stream', (req, res) => {
   res.setHeader('Allow', 'POST, OPTIONS');
   res.status(405).json({
@@ -379,11 +886,12 @@ app.all('/api/chat/stream', (req, res) => {
   });
 });
 
-// Web Oluşturucu: generate a complete standalone HTML page with Tailwind CDN via Model Pool
-app.post('/api/builder/generate', async (req, res) => {
-  if (!process.env.GEMINI_API_KEY) {
+// Web Oluşturucu: Gemini + Groq + OpenAI Pool
+app.post('/api/builder/generate', requireAuth, async (req: AuthedRequest, res) => {
+  const providers = getProviderStatuses();
+  if (!providers.gemini && !providers.groq && !providers.openai) {
     res.status(500).json({
-      error: 'Sunucuda GEMINI_API_KEY tanımlı değil. Settings > Secrets panelinden ekleyebilirsin.',
+      error: 'Sunucuda tanımlı model API anahtarı yok. Settings > Secrets panelinden anahtar ekleyin.',
     });
     return;
   }
@@ -406,8 +914,8 @@ Kurallar:
 - <!doctype html> ile başla ve </html> ile bitir.
 - <script src="https://cdn.tailwindcss.com"></script> ve uygun Google Fonts kullan.
 - Tüm metinleri kullanıcı hangi dilde istediyse o dilde (varsayılan Türkçe) yaz.
-- Gerçekçi içerik, akıcı CSS animasyonları, güzel tipografi, SVG ikonlar ve çalışan JavaScript etkileşimleri ekle (sekmeler, mobil menü, modal, form bildirimi gibi).
-- Harici bozulabilecek kırık görsel URL'leri kullanma; bunun yerine kaliteli CSS gradyanları, geometrik SVG illüstrasyonlar ve estetik tipografik kartlar kullan.`;
+- Gerçekçi içerik, akıcı CSS animasyonları, güzel tipografi, SVG ikonlar ve çalışan JavaScript etkileşimleri ekle.
+- Harici bozulabilecek kırık görsel URL'leri kullanma.`;
 
   const userInput = currentHtml?.trim()
     ? `Mevcut HTML kodunu şu kullanıcı talimatına göre geliştir ve eksiksiz güncel HTML'i döndür:\n\nTalimat: ${prompt.trim()}\n\nMevcut HTML:\n${currentHtml.slice(0, 32000)}`
@@ -420,20 +928,28 @@ Kurallar:
     const startTime = Date.now();
     recordAttempt(candidate.id);
     try {
-      const interaction = await getAi().interactions.create({
-        model: candidate.id,
-        input: userInput,
-        system_instruction: builderSystem,
-        generation_config: {
-          thinking_level: candidate.defaultThinkingLevel ?? 'low',
-        },
-        store: false,
-      });
+      let html = '';
+      if (candidate.provider === 'gemini') {
+        const interaction = await getAi().interactions.create({
+          model: candidate.id,
+          input: userInput,
+          system_instruction: builderSystem,
+          generation_config: {
+            thinking_level: candidate.defaultThinkingLevel ?? 'low',
+          },
+          store: false,
+        });
+        html = (interaction.output_text ?? '').trim();
+      } else {
+        html = await generateOpenAiCompatText({
+          provider: candidate.provider,
+          model: candidate.id,
+          systemInstruction: builderSystem,
+          userPrompt: userInput,
+        });
+      }
 
-      let html = (interaction.output_text ?? '').trim();
-      // Strip markdown fences if model included them
       html = html.replace(/^```(?:html)?\s*/i, '').replace(/\s*```$/i, '').trim();
-
       if (!html.toLowerCase().includes('<html') && !html.toLowerCase().includes('<!doctype')) {
         html = `<!doctype html>\n<html lang="tr">\n<head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width,initial-scale=1.0" /><script src="https://cdn.tailwindcss.com"></script></head>\n<body>\n${html}\n</body>\n</html>`;
       }
@@ -444,6 +960,7 @@ Kurallar:
         html,
         model: candidate.id,
         label: candidate.label,
+        provider: candidate.provider,
         latencyMs: Date.now() - startTime,
         pool: getPoolSnapshot(),
       });
@@ -461,8 +978,8 @@ Kurallar:
   });
 });
 
-// Resim Stüdyosu: real image generation & editing
-app.post('/api/image/generate', async (req, res) => {
+// Resim Stüdyosu (Gemini Image Models)
+app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => {
   if (!process.env.GEMINI_API_KEY) {
     res.status(500).json({
       error: 'Sunucuda GEMINI_API_KEY tanımlı değil. Settings > Secrets panelinden ekleyebilirsin.',
@@ -498,28 +1015,19 @@ app.post('/api/image/generate', async (req, res) => {
     ? `${prompt.trim()}. Style: ${stylePreset.trim()}. High quality, crisp details, professional composition.`
     : prompt.trim();
 
-  const inputPayload = sourceImage?.data && sourceImage?.mimeType
-    ? [
-        {
-          type: 'image' as const,
-          data: sourceImage.data,
-          mime_type: sourceImage.mimeType,
-        },
-        {
-          type: 'text' as const,
-          text: finalPrompt,
-        },
-      ]
-    : finalPrompt;
+  const inputPayload =
+    sourceImage?.data && sourceImage?.mimeType
+      ? [
+          {type: 'image' as const, data: sourceImage.data, mime_type: sourceImage.mimeType},
+          {type: 'text' as const, text: finalPrompt},
+        ]
+      : finalPrompt;
 
   try {
     const interaction = await getAi().interactions.create({
       model: safeModel,
       input: inputPayload,
-      response_format: {
-        type: 'image',
-        aspect_ratio: safeRatio as '1:1',
-      },
+      response_format: {type: 'image', aspect_ratio: safeRatio as '1:1'},
       store: false,
     });
 
@@ -542,7 +1050,7 @@ app.post('/api/image/generate', async (req, res) => {
   } catch (err) {
     const info = classifyError(err);
     const message = info.isRateLimit
-      ? 'Görsel modelleri için faturalandırmalı (paid) Gemini API anahtarı gerekiyor. Settings > Secrets panelinden anahtarını güncelleyerek Resim Stüdyosu’nu aktifleştirebilirsin.'
+      ? 'Görsel modelleri için faturalandırmalı (paid) Gemini API anahtarı gerekiyor.'
       : info.isAuthError
         ? 'API anahtarı görsel üretim iznine sahip değil. Lütfen Settings > Secrets panelini kontrol et.'
         : `Görsel üretilemedi: ${info.message.slice(0, 180)}`;
@@ -550,7 +1058,7 @@ app.post('/api/image/generate', async (req, res) => {
   }
 });
 
-// Create HTTP server so we can attach WebSocket server for Canlı Küre (Gemini Live API)
+// HTTP Server & Authenticated WebSocket Server for Canlı Küre
 const server = http.createServer(app);
 const wss = new WebSocketServer({noServer: true});
 
@@ -564,6 +1072,25 @@ server.on('upgrade', (request, socket, head) => {
 });
 
 wss.on('connection', async (clientWs, request) => {
+  const reqUrl = new URL(request.url || '/live', `http://${request.headers.host || 'localhost'}`);
+  const token = reqUrl.searchParams.get('token');
+  const forwarded = request.headers['x-forwarded-for'];
+  const cfIp = request.headers['cf-connecting-ip'];
+  const ip =
+    (typeof cfIp === 'string' && cfIp.trim()) ||
+    (typeof forwarded === 'string' && forwarded.split(',')[0].trim()) ||
+    request.socket?.remoteAddress?.replace(/^::ffff:/, '') ||
+    'unknown';
+
+  const authCheck = await authenticateToken(token, ip);
+  if (!authCheck.ok) {
+    clientWs.send(
+      JSON.stringify({error: authCheck.error, banned: Boolean(authCheck.ban), ban: authCheck.ban})
+    );
+    clientWs.close();
+    return;
+  }
+
   if (!process.env.GEMINI_API_KEY) {
     clientWs.send(JSON.stringify({error: 'GEMINI_API_KEY eksik.'}));
     clientWs.close();
@@ -571,7 +1098,6 @@ wss.on('connection', async (clientWs, request) => {
   }
 
   const allowedVoices = new Set(['Zephyr', 'Puck', 'Kore', 'Charon', 'Fenrir']);
-  const reqUrl = new URL(request.url || '/live', `http://${request.headers.host || 'localhost'}`);
   const requestedVoice = reqUrl.searchParams.get('voice') || 'Zephyr';
   const voiceName = allowedVoices.has(requestedVoice) ? requestedVoice : 'Zephyr';
   let session: Awaited<ReturnType<ReturnType<typeof getLiveAi>['live']['connect']>> | null = null;
@@ -585,9 +1111,7 @@ wss.on('connection', async (clientWs, request) => {
         inputAudioTranscription: {},
         outputAudioTranscription: {},
         speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {voiceName},
-          },
+          voiceConfig: {prebuiltVoiceConfig: {voiceName}},
         },
         systemInstruction:
           'Sen BurakAI Canlı Küre sesli asistanısın. Kısa, doğal, enerjik ve samimi Türkçe yanıtlar ver. Kullanıcı konuşmayı kestiğinde hemen dur ve onu dinle.',
@@ -691,7 +1215,9 @@ async function startServer() {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`BurakAI server running on http://localhost:${PORT}`);
+    console.log(
+      `BurakAI server running on http://localhost:${PORT} (storage=${getStorageMode()}, providers=${JSON.stringify(getProviderStatuses())})`
+    );
   });
 }
 
