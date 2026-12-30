@@ -36,6 +36,8 @@ import type {
 import {COIN_COSTS} from '../types';
 import {MarkdownMessage} from './MarkdownMessage';
 import {BrandMark} from './BrandMark';
+import {ModelPowerSlider} from './ModelPowerSlider';
+import {DEEP_MODEL_IDS, resolveModelMode} from '../lib/modelModes';
 import {playSoftClick} from '../lib/sounds';
 import type {NoticeTone} from './NotificationCenter';
 
@@ -205,6 +207,26 @@ export function NeuralChat({
   const recognitionRef = useRef<{stop: () => void} | null>(null);
 
   const messages = conversation?.messages ?? [];
+
+  const activeMode = useMemo(
+    () => resolveModelMode(settings.modelSliderValue),
+    [settings.modelSliderValue]
+  );
+
+  const geminiReady = useMemo(
+    () =>
+      poolModels.length === 0 ||
+      poolModels.some(
+        (m) =>
+          (DEEP_MODEL_IDS as readonly string[]).includes(m.id) &&
+          m.stats.status !== 'unconfigured'
+      ),
+    [poolModels]
+  );
+
+  const effectiveCost = settings.pinnedModelId ? COIN_COSTS.chat : activeMode.coinCost;
+  const isDeepMaxDock = !settings.pinnedModelId && activeMode.zone === 'deep' && activeMode.isMax;
+  const isFastMaxDock = !settings.pinnedModelId && activeMode.zone === 'fast' && activeMode.isMax;
 
   const showSlashMenu = input.startsWith('/') && !input.includes(' ');
   const filteredSlash = useMemo(() => {
@@ -384,12 +406,24 @@ export function NeuralChat({
           ? `Modern, temiz ve hatasız bir kod çözümü yaz:\n${raw.slice(5).trim()}`
           : raw;
 
-    if (coins < COIN_COSTS.chat) {
+    const usingDeepMode = !settings.pinnedModelId && activeMode.zone === 'deep';
+    const currentCost = settings.pinnedModelId ? COIN_COSTS.chat : activeMode.coinCost;
+
+    if (usingDeepMode && coins < currentCost) {
+      onUpdateSettings({modelSliderValue: 50});
+      flashNotice(
+        'Derin Düşünme için en az 2 Coin gerekiyor — Standart moda dönüldü.',
+        'warning'
+      );
+      return;
+    }
+
+    if (coins < currentCost) {
       flashNotice('Yetersiz Coin! Günlük Yıldız Patlat ile yeni Coin kazanabilirsin.');
       return;
     }
 
-    if (!onSpendCoins(COIN_COSTS.chat)) return;
+    if (!onSpendCoins(currentCost)) return;
     if (settings.soundEnabled) playSoftClick();
 
     const hasImageAttachment = attachments.some((a) => a.mimeType.startsWith('image/'));
@@ -439,11 +473,33 @@ export function NeuralChat({
     let metaLabel = '';
     let metaTier = '';
     let switchedFrom: string[] = [];
+    let deepFallbackTriggered = false;
+    let skipDeepFallback = false;
+
+    const triggerDeepFallback = (reason: string) => {
+      if (!usingDeepMode || deepFallbackTriggered || skipDeepFallback) return;
+      deepFallbackTriggered = true;
+      onUpdateSettings({modelSliderValue: 50});
+      flashNotice(reason, 'warning');
+    };
 
     const patchAssistant = (patch: Partial<ChatMessage>) => {
       const next = updatedBase.map((m) => (m.id === assistantMsgId ? {...m, ...patch} : m));
       onUpdateMessages(convId, next);
     };
+
+    const effectivePreferredOrder = settings.pinnedModelId
+      ? settings.preferredModelOrder
+      : hasImageAttachment
+        ? [...activeMode.preferredOrder, 'gemini-3.5-flash-lite', 'gpt-4o-mini']
+        : searchActive
+          ? ['gemini-3.5-flash-lite', ...activeMode.preferredOrder]
+          : activeMode.preferredOrder;
+    const strictOrder =
+      !settings.pinnedModelId &&
+      activeMode.strictOrder &&
+      !hasImageAttachment &&
+      !searchActive;
 
     try {
       const response = await fetch('/api/chat/stream', {
@@ -457,9 +513,10 @@ export function NeuralChat({
           messages: historyForApi,
           useWebSearch: searchActive,
           systemInstruction: settings.systemInstruction,
-          preferredOrder: settings.preferredModelOrder,
+          preferredOrder: effectivePreferredOrder,
           pinnedModelId: settings.pinnedModelId,
           autoFailover: settings.autoFailover,
+          strictOrder,
         }),
       });
 
@@ -480,10 +537,12 @@ export function NeuralChat({
           ban?: BanInfo;
         };
         if (response.status === 403 && errData.banned && errData.ban) {
+          skipDeepFallback = true;
           onBanned(errData.ban);
           throw new Error(errData.error || 'Erişiminiz engellendi.');
         }
         if (response.status === 401) {
+          skipDeepFallback = true;
           onUnauthorized();
           throw new Error('Oturum süresi doldu, lütfen yeniden giriş yapın.');
         }
@@ -524,6 +583,14 @@ export function NeuralChat({
               if (Array.isArray(payload.switchedFrom)) {
                 switchedFrom = payload.switchedFrom.map(String);
               }
+              if (
+                metaModelId &&
+                !(DEEP_MODEL_IDS as readonly string[]).includes(metaModelId)
+              ) {
+                triggerDeepFallback(
+                  `Gemini modelleri yanıt vermedi — ${metaLabel || 'yedek model'} ile devam ediliyor ve Standart moda dönüldü.`
+                );
+              }
               setActiveStreamStatus(`${metaLabel} yanıtlıyor`);
               patchAssistant({
                 modelId: metaModelId,
@@ -554,10 +621,20 @@ export function NeuralChat({
               if (Array.isArray(payload.pool)) {
                 onPoolUpdate(payload.pool as PoolModelSnapshot[]);
               }
+              const doneModelId = String(payload.model || metaModelId);
+              const doneLabel = String(payload.label || metaLabel);
+              if (
+                doneModelId &&
+                !(DEEP_MODEL_IDS as readonly string[]).includes(doneModelId)
+              ) {
+                triggerDeepFallback(
+                  `Gemini modelleri yanıt vermedi — ${doneLabel || 'yedek model'} kullanıldı ve Standart moda dönüldü.`
+                );
+              }
               patchAssistant({
                 content: accText || 'Yanıt oluşturulamadı.',
-                modelId: String(payload.model || metaModelId),
-                modelLabel: String(payload.label || metaLabel),
+                modelId: doneModelId,
+                modelLabel: doneLabel,
                 modelTier: String(payload.tier || metaTier),
                 latencyMs: typeof payload.latencyMs === 'number' ? payload.latencyMs : undefined,
                 switchedFrom: Array.isArray(payload.switchedFrom)
@@ -570,6 +647,11 @@ export function NeuralChat({
             } else if (currentEvent === 'error') {
               if (Array.isArray(payload.pool)) {
                 onPoolUpdate(payload.pool as PoolModelSnapshot[]);
+              }
+              if (!accText) {
+                triggerDeepFallback(
+                  'Derin Düşünme modellerinden yanıt alınamadı — Standart moda dönüldü.'
+                );
               }
               patchAssistant({
                 content: accText
@@ -584,6 +666,11 @@ export function NeuralChat({
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
+        if (!accText) {
+          triggerDeepFallback(
+            'Derin Düşünme modellerinden yanıt alınamadı — Standart moda dönüldü.'
+          );
+        }
         const message = err instanceof Error ? err.message : 'Bağlantı hatası oluştu.';
         patchAssistant({
           content: accText ? `${accText}\n\n${message}` : message,
@@ -990,8 +1077,25 @@ export function NeuralChat({
             </div>
           )}
 
-          <div className="input-dock-glow">
-            <div className="rounded-[20.5px] bg-white/94 p-3 backdrop-blur-2xl">
+          <div
+            className={`input-dock-glow ${
+              isDeepMaxDock ? 'dock-max-deep' : isFastMaxDock ? 'dock-max-fast' : ''
+            }`}
+          >
+            <div className="rounded-[20.5px] bg-white/94 backdrop-blur-2xl">
+              <ModelPowerSlider
+                value={settings.modelSliderValue}
+                onChange={(val) => onUpdateSettings({modelSliderValue: val})}
+                coins={coins}
+                geminiReady={geminiReady}
+                disabled={isStreaming}
+                soundEnabled={settings.soundEnabled}
+                pinnedModelLabel={settings.pinnedModelId ? activePinnedLabel : null}
+                onClearPin={() => onUpdateSettings({pinnedModelId: null, autoFailover: true})}
+                onAutoFallback={(reason) => flashNotice(reason, 'warning')}
+              />
+
+              <div className="p-3 pt-2">
               <textarea
                 ref={textareaRef}
                 value={input}
@@ -1186,14 +1290,15 @@ export function NeuralChat({
                     onClick={() => sendMessage()}
                     disabled={!input.trim() && attachments.length === 0}
                     className="fab-tool btn-liquid-primary flex h-10 items-center gap-1.5 rounded-xl px-4.5 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
-                    title="Gönder (-1 Coin)"
+                    title={`Gönder (-${effectiveCost} Coin)`}
                   >
                     <ArrowUp className="h-4 w-4" />
                     <span className="font-mono text-[11px] tabular-nums opacity-90">
-                      -{COIN_COSTS.chat}
+                      -{effectiveCost}
                     </span>
                   </button>
                 )}
+              </div>
               </div>
             </div>
           </div>

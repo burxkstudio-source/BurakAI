@@ -1,5 +1,5 @@
-import {useCallback, useEffect, useState} from 'react';
-import {Coins, Menu, Radio, Search, WifiOff} from 'lucide-react';
+import {Suspense, lazy, useCallback, useEffect, useMemo, useState} from 'react';
+import {Coins, Loader2, Menu, Radio, Search, WifiOff} from 'lucide-react';
 import type {
   AppSettings,
   AuthUser,
@@ -26,20 +26,46 @@ import {SplashScreen} from './components/SplashScreen';
 import {CommandPalette} from './components/CommandPalette';
 import {Sidebar} from './components/Sidebar';
 import {NeuralChat} from './components/NeuralChat';
-import {LiveSphereModal} from './components/LiveSphereModal';
-import {StarPopGame} from './components/StarPopGame';
-import {ImageStudio} from './components/ImageStudio';
-import {WebBuilder} from './components/WebBuilder';
-import {SettingsView} from './components/SettingsView';
-import {DownloadPage} from './components/DownloadPage';
 import {AuthScreen} from './components/AuthScreen';
 import {BannedScreen} from './components/BannedScreen';
-import {AdminPanel} from './components/AdminPanel';
 import {
   NotificationCenter,
   type AppNotification,
   type NoticeTone,
 } from './components/NotificationCenter';
+
+const LiveSphereModal = lazy(() =>
+  import('./components/LiveSphereModal').then((m) => ({default: m.LiveSphereModal}))
+);
+const StarPopGame = lazy(() =>
+  import('./components/StarPopGame').then((m) => ({default: m.StarPopGame}))
+);
+const ImageStudio = lazy(() =>
+  import('./components/ImageStudio').then((m) => ({default: m.ImageStudio}))
+);
+const WebBuilder = lazy(() =>
+  import('./components/WebBuilder').then((m) => ({default: m.WebBuilder}))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({default: m.SettingsView}))
+);
+const DownloadPage = lazy(() =>
+  import('./components/DownloadPage').then((m) => ({default: m.DownloadPage}))
+);
+const AdminPanel = lazy(() =>
+  import('./components/AdminPanel').then((m) => ({default: m.AdminPanel}))
+);
+
+function ViewLoadingFallback() {
+  return (
+    <div className="flex h-full items-center justify-center p-8 text-slate-500">
+      <div className="inline-flex items-center gap-2.5 rounded-2xl border border-slate-900/[0.08] bg-white/85 px-4 py-2.5 text-[13px] font-medium shadow-sm">
+        <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
+        <span>Yükleniyor...</span>
+      </div>
+    </div>
+  );
+}
 
 const SECTION_META: Record<NavSection, {title: string; subtitle: string}> = {
   chat: {title: 'Burakai-Rebuilded', subtitle: 'Akıllı model havuzu aktif'},
@@ -53,14 +79,16 @@ const SECTION_META: Record<NavSection, {title: string; subtitle: string}> = {
 
 const FALLBACK_POOL: PoolModelSnapshot[] = [
   {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
+    id: 'qwen/qwen3.8-27b',
+    label: 'Qwen 3.8 27B · Groq',
+    provider: 'groq',
     tier: 'Birincil',
-    description: 'En dengeli kalite, hızlı yanıt ve yüksek günlük kullanım limiti.',
+    description: 'Varsayılan ana model — Groq üzerinde yüksek kalite, kodlama ve hızlı yanıt.',
     qualityRank: 1,
-    limitLabel: 'Yüksek Limit',
-    supportsSearch: true,
-    supportsThinking: true,
+    limitLabel: 'Varsayılan · Hızlı',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
     stats: {
       requests: 0,
       successes: 0,
@@ -74,14 +102,16 @@ const FALLBACK_POOL: PoolModelSnapshot[] = [
     },
   },
   {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
+    id: 'openai/gpt-oss-120b',
+    label: 'GPT-OSS 120B · Groq',
+    provider: 'groq',
     tier: 'Yedek',
-    description: 'Güçlü akıl yürütme, kodlama ve karmaşık analizler için akıllı yedek.',
+    description: 'Güçlü Groq alternatifi — akıl yürütme ve kodlama için büyük model.',
     qualityRank: 2,
-    limitLabel: 'Geniş Limit',
-    supportsSearch: true,
-    supportsThinking: true,
+    limitLabel: 'Güçlü Groq',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
     stats: {
       requests: 0,
       successes: 0,
@@ -95,14 +125,16 @@ const FALLBACK_POOL: PoolModelSnapshot[] = [
     },
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
+    id: 'allam-2-7b',
+    label: 'ALLaM 2 7B · Groq',
+    provider: 'groq',
     tier: 'Kota Kalkanı',
-    description: 'Kesintisiz sohbet için ultra hızlı ve en yüksek kota kapasiteli model.',
-    qualityRank: 3,
-    limitLabel: 'Maksimum Limit',
-    supportsSearch: true,
-    supportsThinking: true,
+    description: 'En hızlı Groq modeli — basit sorular ve kesintisiz kota koruması.',
+    qualityRank: 4,
+    limitLabel: 'Ultra Hızlı',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
     stats: {
       requests: 0,
       successes: 0,
@@ -404,10 +436,22 @@ export default function App() {
 
   const headerInfo = SECTION_META[activeSection];
 
+  const effectiveAmbient = useMemo<'high' | 'balanced' | 'off'>(() => {
+    if (settings.ambientEffects === 'off') return 'off';
+    if (typeof window === 'undefined') return settings.ambientEffects;
+    const isMobile = window.innerWidth < 768;
+    const nav = navigator as Navigator & {deviceMemory?: number};
+    const isLowMemory = typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 4;
+    if ((isMobile || isLowMemory) && settings.ambientEffects === 'high') {
+      return 'balanced';
+    }
+    return settings.ambientEffects;
+  }, [settings.ambientEffects]);
+
   if (activeBan && !showSplash) {
     return (
       <div className="relative h-[100dvh] w-full overflow-hidden bg-[#F8FAFD] text-slate-900">
-        <AmbientBackdrop intensity={settings.ambientEffects} />
+        <AmbientBackdrop intensity={effectiveAmbient} paused />
         <BannedScreen ban={activeBan} onRetryCheck={fetchAuthStatus} />
       </div>
     );
@@ -417,7 +461,7 @@ export default function App() {
     return (
       <div className="relative h-[100dvh] w-full overflow-hidden bg-[#F8FAFD] text-slate-900">
         {showSplash && <SplashScreen onDone={() => setShowSplash(false)} />}
-        <AmbientBackdrop intensity={settings.ambientEffects} />
+        <AmbientBackdrop intensity={effectiveAmbient} paused={showSplash || typeof window !== 'undefined' && window.innerWidth < 768} />
         <AuthScreen
           needsFirstAdmin={needsFirstAdmin}
           storageMode={storageMode}
@@ -445,7 +489,7 @@ export default function App() {
     <div className="relative flex h-[100dvh] w-full overflow-hidden bg-[#F8FAFD] text-slate-900">
       {showSplash && <SplashScreen onDone={() => setShowSplash(false)} />}
 
-      <AmbientBackdrop intensity={settings.ambientEffects} />
+      <AmbientBackdrop intensity={effectiveAmbient} paused={showSplash} />
 
       <div className="relative z-20 h-full shrink-0">
         <Sidebar
@@ -561,82 +605,88 @@ export default function App() {
               />
             )}
 
-            {activeSection === 'game' && (
-              <StarPopGame onEarnCoins={handleEarnCoins} soundEnabled={settings.soundEnabled} />
-            )}
+            <Suspense fallback={<ViewLoadingFallback />}>
+              {activeSection === 'game' && (
+                <StarPopGame onEarnCoins={handleEarnCoins} soundEnabled={settings.soundEnabled} />
+              )}
 
-            {activeSection === 'studio' && (
-              <ImageStudio
-                seedPrompt={seedPrompt}
-                onConsumeSeedPrompt={() => setSeedPrompt('')}
-                coins={coins}
-                onSpendCoins={handleSpendCoins}
-                authToken={authToken}
-                onBanned={handleBanned}
-                onUnauthorized={handleUnauthorized}
-              />
-            )}
+              {activeSection === 'studio' && (
+                <ImageStudio
+                  seedPrompt={seedPrompt}
+                  onConsumeSeedPrompt={() => setSeedPrompt('')}
+                  coins={coins}
+                  onSpendCoins={handleSpendCoins}
+                  authToken={authToken}
+                  onBanned={handleBanned}
+                  onUnauthorized={handleUnauthorized}
+                />
+              )}
 
-            {activeSection === 'builder' && (
-              <WebBuilder
-                seedPrompt={seedPrompt}
-                onConsumeSeedPrompt={() => setSeedPrompt('')}
-                incomingHtml={incomingBuilderHtml}
-                onConsumeIncomingHtml={() => setIncomingBuilderHtml(null)}
-                coins={coins}
-                onSpendCoins={handleSpendCoins}
-                settings={settings}
-                onPoolUpdate={setPoolModels}
-                authToken={authToken}
-                onBanned={handleBanned}
-                onUnauthorized={handleUnauthorized}
-              />
-            )}
+              {activeSection === 'builder' && (
+                <WebBuilder
+                  seedPrompt={seedPrompt}
+                  onConsumeSeedPrompt={() => setSeedPrompt('')}
+                  incomingHtml={incomingBuilderHtml}
+                  onConsumeIncomingHtml={() => setIncomingBuilderHtml(null)}
+                  coins={coins}
+                  onSpendCoins={handleSpendCoins}
+                  settings={settings}
+                  onPoolUpdate={setPoolModels}
+                  authToken={authToken}
+                  onBanned={handleBanned}
+                  onUnauthorized={handleUnauthorized}
+                />
+              )}
 
-            {activeSection === 'admin' && authUser.role === 'admin' && (
-              <AdminPanel
-                authToken={authToken}
-                currentUser={authUser}
-                onBanned={handleBanned}
-                onUnauthorized={handleUnauthorized}
-                onNotify={pushNotification}
-              />
-            )}
+              {activeSection === 'admin' && authUser.role === 'admin' && (
+                <AdminPanel
+                  authToken={authToken}
+                  currentUser={authUser}
+                  onBanned={handleBanned}
+                  onUnauthorized={handleUnauthorized}
+                  onNotify={pushNotification}
+                />
+              )}
 
-            {activeSection === 'settings' && (
-              <SettingsView
-                settings={settings}
-                onUpdateSettings={handleUpdateSettings}
-                poolModels={poolModels}
-                onRefreshPool={fetchPoolStatus}
-                onResetPool={resetPool}
-                profile={profile}
-                onUpdateProfile={setProfile}
-                conversations={conversations}
-                coins={coins}
-                onOpenStarGame={() => setActiveSection('game')}
-                onResetAllData={handleResetAllData}
-                onReplaySplash={() => setShowSplash(true)}
-                providers={providers}
-                storageMode={storageMode}
-              />
-            )}
+              {activeSection === 'settings' && (
+                <SettingsView
+                  settings={settings}
+                  onUpdateSettings={handleUpdateSettings}
+                  poolModels={poolModels}
+                  onRefreshPool={fetchPoolStatus}
+                  onResetPool={resetPool}
+                  profile={profile}
+                  onUpdateProfile={setProfile}
+                  conversations={conversations}
+                  coins={coins}
+                  onOpenStarGame={() => setActiveSection('game')}
+                  onResetAllData={handleResetAllData}
+                  onReplaySplash={() => setShowSplash(true)}
+                  providers={providers}
+                  storageMode={storageMode}
+                />
+              )}
 
-            {activeSection === 'download' && <DownloadPage />}
+              {activeSection === 'download' && <DownloadPage />}
+            </Suspense>
           </div>
         </main>
       </div>
 
-      <LiveSphereModal
-        open={liveSphereOpen}
-        onClose={() => setLiveSphereOpen(false)}
-        settings={settings}
-        coins={coins}
-        onSpendCoins={handleSpendCoins}
-        authToken={authToken}
-        onBanned={handleBanned}
-        onUnauthorized={handleUnauthorized}
-      />
+      {liveSphereOpen && (
+        <Suspense fallback={null}>
+          <LiveSphereModal
+            open={liveSphereOpen}
+            onClose={() => setLiveSphereOpen(false)}
+            settings={settings}
+            coins={coins}
+            onSpendCoins={handleSpendCoins}
+            authToken={authToken}
+            onBanned={handleBanned}
+            onUnauthorized={handleUnauthorized}
+          />
+        </Suspense>
+      )}
 
       <NotificationCenter
         items={notifications}

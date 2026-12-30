@@ -12,8 +12,13 @@ interface D1DatabaseBinding {
   prepare(sql: string): D1PreparedStatement;
 }
 
+interface WorkersAiBinding {
+  run(model: string, input: Record<string, unknown>): Promise<unknown>;
+}
+
 export interface PagesEnv {
   DB?: D1DatabaseBinding;
+  AI?: WorkersAiBinding;
   CLOUDFLARE_ACCOUNT_ID?: string;
   CLOUDFLARE_D1_DATABASE_ID?: string;
   CLOUDFLARE_API_TOKEN?: string;
@@ -109,39 +114,13 @@ const PBKDF2_ITERATIONS = 100_000;
 
 const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
   {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
-    provider: 'gemini',
-    tier: 'Birincil',
-    description: 'En dengeli kalite, görsel analiz ve yüksek günlük kullanım limiti.',
-    qualityRank: 1,
-    limitLabel: 'Yüksek Limit',
-    supportsSearch: true,
-    supportsThinking: true,
-    supportsVision: true,
-    defaultThinkingLevel: 'low',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    provider: 'gemini',
-    tier: 'Yedek',
-    description: 'Güçlü akıl yürütme, kodlama ve karmaşık analizler için akıllı yedek.',
-    qualityRank: 2,
-    limitLabel: 'Geniş Limit',
-    supportsSearch: true,
-    supportsThinking: true,
-    supportsVision: true,
-    defaultThinkingLevel: 'low',
-  },
-  {
     id: 'qwen/qwen3.8-27b',
     label: 'Qwen 3.8 27B · Groq',
     provider: 'groq',
     tier: 'Birincil',
-    description: 'Ana model adayı — Groq üzerinde yüksek kalite, kodlama ve hızlı yanıt.',
-    qualityRank: 3,
-    limitLabel: 'Ana Aday · Hızlı',
+    description: 'Varsayılan ana model — Groq üzerinde yüksek kalite, kodlama ve hızlı yanıt.',
+    qualityRank: 1,
+    limitLabel: 'Varsayılan · Hızlı',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
@@ -151,9 +130,9 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'GPT-OSS 120B · Groq',
     provider: 'groq',
     tier: 'Yedek',
-    description: 'Güçlü alternatif — derin akıl yürütme ve karmaşık görevler için büyük model.',
-    qualityRank: 4,
-    limitLabel: 'Güçlü Alternatif',
+    description: 'Güçlü Groq alternatifi — akıl yürütme ve kodlama için büyük model.',
+    qualityRank: 2,
+    limitLabel: 'Güçlü Groq',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
@@ -163,8 +142,8 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'GPT-OSS 20B · Groq',
     provider: 'groq',
     tier: 'Yedek',
-    description: 'Yedek model — hızlı yanıt süresi ve dengeli kalite kapasitesi.',
-    qualityRank: 5,
+    description: 'Hızlı Groq yedek modeli — dengeli kalite ve düşük gecikme.',
+    qualityRank: 3,
     limitLabel: 'Yedek · Hızlı',
     supportsSearch: false,
     supportsThinking: false,
@@ -175,12 +154,37 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'ALLaM 2 7B · Groq',
     provider: 'groq',
     tier: 'Kota Kalkanı',
-    description: 'Ek alternatif — anlık yanıt ve kesintisiz kota koruması.',
-    qualityRank: 6,
-    limitLabel: 'Ek Alternatif',
+    description: 'En hızlı Groq modeli — basit sorular ve kesintisiz kota koruması.',
+    qualityRank: 4,
+    limitLabel: 'Ultra Hızlı',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    provider: 'gemini',
+    tier: 'Kota Kalkanı',
+    description: 'Ekonomik görsel analiz ve web arama yedek modeli.',
+    qualityRank: 5,
+    limitLabel: 'Ekonomik Yedek',
+    supportsSearch: true,
+    supportsThinking: true,
+    supportsVision: true,
+    defaultThinkingLevel: 'minimal',
+  },
+  {
+    id: 'gpt-4o-mini',
+    label: 'GPT-4o Mini · OpenAI',
+    provider: 'openai',
+    tier: 'Kota Kalkanı',
+    description: 'Hızlı, ekonomik ve görsel destekli OpenAI yedek modeli.',
+    qualityRank: 6,
+    limitLabel: 'Geniş Limit',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: true,
   },
   {
     id: 'gpt-4.1-mini',
@@ -195,29 +199,30 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     supportsVision: true,
   },
   {
-    id: 'gpt-4o-mini',
-    label: 'GPT-4o Mini · OpenAI',
-    provider: 'openai',
-    tier: 'Kota Kalkanı',
-    description: 'Hızlı, ekonomik ve görsel destekli OpenAI yedek modeli.',
-    qualityRank: 8,
-    limitLabel: 'Geniş Limit',
-    supportsSearch: false,
-    supportsThinking: false,
-    supportsVision: true,
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
     provider: 'gemini',
-    tier: 'Kota Kalkanı',
-    description: 'Kesintisiz sohbet için ultra hızlı ve en yüksek kota kapasiteli model.',
-    qualityRank: 9,
-    limitLabel: 'Maksimum Limit',
+    tier: 'Yedek',
+    description: 'Yüksek model — yalnızca Derin Düşünme veya manuel seçimde kullanılır.',
+    qualityRank: 8,
+    limitLabel: 'Derin · Manuel',
     supportsSearch: true,
     supportsThinking: true,
     supportsVision: true,
-    defaultThinkingLevel: 'minimal',
+    defaultThinkingLevel: 'low',
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    provider: 'gemini',
+    tier: 'Yedek',
+    description: 'Yüksek akıl yürütme — yalnızca Derin Düşünme veya manuel seçimde kullanılır.',
+    qualityRank: 9,
+    limitLabel: 'Derin · Manuel',
+    supportsSearch: true,
+    supportsThinking: true,
+    supportsVision: true,
+    defaultThinkingLevel: 'low',
   },
 ];
 
@@ -749,7 +754,8 @@ function getOrderedCandidates(
   preferredOrder?: string[],
   pinnedModelId?: string | null,
   autoFailover = true,
-  requireVision = false
+  requireVision = false,
+  strictOrder = false
 ): PoolModelMeta[] {
   const byId = new Map(DEFAULT_POOL_MODELS.map((m) => [m.id, m]));
   const providers = getProviderStatuses(env);
@@ -767,20 +773,24 @@ function getOrderedCandidates(
       }
     }
   } else {
-    if (Array.isArray(preferredOrder)) {
+    if (Array.isArray(preferredOrder) && preferredOrder.length > 0) {
       for (const id of preferredOrder) {
         const m = byId.get(id);
         if (m && !ordered.some((o) => o.id === m.id)) ordered.push(m);
       }
     }
-    for (const m of DEFAULT_POOL_MODELS) {
-      if (!ordered.some((o) => o.id === m.id)) ordered.push(m);
+    if (!strictOrder || requireVision || ordered.length === 0) {
+      for (const m of DEFAULT_POOL_MODELS) {
+        if (!ordered.some((o) => o.id === m.id)) ordered.push(m);
+      }
     }
     if (!autoFailover) ordered = ordered.slice(0, 1);
   }
 
   const configured = ordered.filter((m) => providers[m.provider]);
-  const pool = configured.length > 0 ? configured : ordered;
+  const fallbackAll = DEFAULT_POOL_MODELS.filter((m) => providers[m.provider]);
+  const pool =
+    configured.length > 0 ? configured : fallbackAll.length > 0 ? fallbackAll : ordered;
   const capabilityFiltered = requireVision
     ? [...pool.filter((m) => m.supportsVision), ...pool.filter((m) => !m.supportsVision)]
     : pool;
@@ -1570,6 +1580,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         preferredOrder?: string[];
         pinnedModelId?: string | null;
         autoFailover?: boolean;
+        strictOrder?: boolean;
       }>(request);
 
       const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -1613,7 +1624,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         body.preferredOrder,
         body.pinnedModelId,
         body.autoFailover ?? true,
-        hasImageAttachment
+        hasImageAttachment,
+        Boolean(body.strictOrder)
       );
       const effectiveSystem = body.systemInstruction?.trim()
         ? `${DEFAULT_SYSTEM_INSTRUCTION}\n\nEk Kullanıcı Talimatı:\n${body.systemInstruction.trim()}`
@@ -1878,19 +1890,12 @@ Kurallar:
       return jsonResponse({error: formatFriendlyError(lastError), pool: getPoolSnapshot(env)}, 502);
     }
 
-    // POST /api/image/generate
+    // POST /api/image/generate — Cloudflare Workers AI (flux-1-schnell) primary, Pollinations.ai fallback
     if (pathname === '/api/image/generate') {
       if (method !== 'POST') return methodNotAllowed(pathname, 'POST, OPTIONS', method);
       const auth = await authenticateRequest(request, env);
       if (!auth.ok) {
         return jsonResponse({error: auth.error, banned: Boolean(auth.ban), ban: auth.ban}, auth.status);
-      }
-      const key = env.GEMINI_API_KEY?.trim();
-      if (!key) {
-        return jsonResponse(
-          {error: 'Sunucuda GEMINI_API_KEY tanımlı değil. Görsel üretimi için Gemini anahtarı ekleyin.'},
-          500
-        );
       }
       const body = await readJsonBody<{
         prompt?: string;
@@ -1903,60 +1908,241 @@ Kurallar:
         return jsonResponse({error: 'Lütfen oluşturulacak görseli tarif et.'}, 400);
       }
 
+      const bytesToBase64 = (buf: ArrayBuffer): string => {
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+        }
+        return btoa(binary);
+      };
+
+      const ratioToDims = (ratio: string): {width: number; height: number} => {
+        switch (ratio) {
+          case '16:9': return {width: 1024, height: 576};
+          case '9:16': return {width: 576, height: 1024};
+          case '4:3': return {width: 1024, height: 768};
+          case '3:4': return {width: 768, height: 1024};
+          case '3:2': return {width: 1024, height: 680};
+          case '2:3': return {width: 680, height: 1024};
+          default: return {width: 1024, height: 1024};
+        }
+      };
+
       const allowedRatios = new Set(['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']);
       const safeRatio = body.aspectRatio && allowedRatios.has(body.aspectRatio) ? body.aspectRatio : '1:1';
-      const safeModel =
-        body.model === 'gemini-nano-banana-3' ? 'gemini-nano-banana-3' : 'gemini-3.1-flash-lite-image';
+      const requestedModel = body.model || 'auto';
       const finalPrompt = body.stylePreset?.trim()
         ? `${body.prompt.trim()}. Style: ${body.stylePreset.trim()}. High quality, crisp details, professional composition.`
         : body.prompt.trim();
 
-      const input =
-        body.sourceImage?.data && body.sourceImage?.mimeType
+      const wantsGemini =
+        requestedModel === 'gemini-3.1-flash-lite-image' ||
+        requestedModel === 'gemini-nano-banana-3';
+      const hasSourceImage = Boolean(body.sourceImage?.data && body.sourceImage?.mimeType);
+
+      if (hasSourceImage || wantsGemini) {
+        const key = env.GEMINI_API_KEY?.trim();
+        if (!key) {
+          return jsonResponse(
+            {
+              error: hasSourceImage
+                ? 'Kaynak görsel düzenleme için GEMINI_API_KEY gerekli. Sıfırdan görsel üretmek için kaynak görseli kaldırıp FLUX.1 Schnell / Pollinations.ai kullanabilirsin.'
+                : 'Gemini Görsel modeli için GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.',
+            },
+            400
+          );
+        }
+        const safeGeminiModel =
+          requestedModel === 'gemini-nano-banana-3'
+            ? 'gemini-nano-banana-3'
+            : 'gemini-3.1-flash-lite-image';
+        const input = hasSourceImage
           ? [
-              {type: 'image', data: body.sourceImage.data, mime_type: body.sourceImage.mimeType},
+              {type: 'image', data: body.sourceImage!.data, mime_type: body.sourceImage!.mimeType},
               {type: 'text', text: finalPrompt},
             ]
           : finalPrompt;
 
-      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': key,
-          'User-Agent': 'aistudio-build',
-        },
-        body: JSON.stringify({
-          model: safeModel,
-          input,
-          response_format: {type: 'image', aspect_ratio: safeRatio},
-          store: false,
-        }),
-      });
-      if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        const info = classifyError(`${res.status} ${text}`);
+        const gRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': key,
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify({
+            model: safeGeminiModel,
+            input,
+            response_format: {type: 'image', aspect_ratio: safeRatio},
+            store: false,
+          }),
+        });
+        if (!gRes.ok) {
+          const text = await gRes.text().catch(() => '');
+          const info = classifyError(`${gRes.status} ${text}`);
+          return jsonResponse(
+            {
+              error: info.isRateLimit
+                ? 'Görsel modelleri için faturalandırmalı Gemini API anahtarı gerekiyor.'
+                : `Görsel üretilemedi: ${text.slice(0, 180)}`,
+            },
+            info.status === 429 ? 429 : 502
+          );
+        }
+        const data = (await gRes.json()) as {output_image?: {data?: string; mime_type?: string}};
+        if (!data.output_image?.data) {
+          return jsonResponse({error: 'Görsel çıktısı alınamadı.'}, 502);
+        }
+        const mimeType = data.output_image.mime_type || 'image/png';
+        return jsonResponse({
+          ok: true,
+          imageUrl: `data:${mimeType};base64,${data.output_image.data}`,
+          mimeType,
+          model: safeGeminiModel,
+          modelLabel: safeGeminiModel === 'gemini-nano-banana-3' ? 'Nano Banana 3 · Gemini' : 'Flash Lite · Gemini',
+          aspectRatio: safeRatio,
+        });
+      }
+
+      let switchedFrom: string | undefined;
+      let lastErrMsg = '';
+
+      // Primary: Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)
+      if (requestedModel !== 'pollinations') {
+        // 1a. Native Pages AI binding (zero API token required!)
+        if (env.AI && typeof env.AI.run === 'function') {
+          try {
+            const output = await env.AI.run('@cf/black-forest-labs/flux-1-schnell', {
+              prompt: finalPrompt,
+              steps: 4,
+            });
+            if (output && typeof output === 'object') {
+              const maybeImg = (output as {image?: string}).image;
+              if (typeof maybeImg === 'string' && maybeImg.length > 0) {
+                return jsonResponse({
+                  ok: true,
+                  imageUrl: `data:image/jpeg;base64,${maybeImg}`,
+                  mimeType: 'image/jpeg',
+                  model: 'flux-1-schnell',
+                  modelLabel: 'FLUX.1 Schnell · Cloudflare',
+                  aspectRatio: safeRatio,
+                });
+              }
+              if (output instanceof ArrayBuffer) {
+                return jsonResponse({
+                  ok: true,
+                  imageUrl: `data:image/png;base64,${bytesToBase64(output)}`,
+                  mimeType: 'image/png',
+                  model: 'flux-1-schnell',
+                  modelLabel: 'FLUX.1 Schnell · Cloudflare',
+                  aspectRatio: safeRatio,
+                });
+              }
+              if (output instanceof ReadableStream) {
+                const ab = await new Response(output).arrayBuffer();
+                return jsonResponse({
+                  ok: true,
+                  imageUrl: `data:image/png;base64,${bytesToBase64(ab)}`,
+                  mimeType: 'image/png',
+                  model: 'flux-1-schnell',
+                  modelLabel: 'FLUX.1 Schnell · Cloudflare',
+                  aspectRatio: safeRatio,
+                });
+              }
+            }
+            throw new Error('Workers AI binding boş yanıt döndürdü');
+          } catch (err) {
+            lastErrMsg = err instanceof Error ? err.message : String(err);
+            switchedFrom = 'FLUX.1 Schnell';
+          }
+        } else if (env.CLOUDFLARE_ACCOUNT_ID?.trim() && env.CLOUDFLARE_API_TOKEN?.trim()) {
+          // 1b. Cloudflare Workers AI REST API fallback
+          try {
+            const cfRes = await fetch(
+              `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID.trim()}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN.trim()}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({prompt: finalPrompt, steps: 4}),
+              }
+            );
+            if (!cfRes.ok) {
+              const t = await cfRes.text().catch(() => '');
+              throw new Error(`Workers AI HTTP ${cfRes.status}: ${t.slice(0, 120)}`);
+            }
+            const ct = cfRes.headers.get('content-type') || '';
+            if (ct.includes('application/json')) {
+              const j = (await cfRes.json()) as {result?: {image?: string}; image?: string};
+              const b64 = j.result?.image || j.image;
+              if (!b64) throw new Error('Workers AI boş görsel döndürdü');
+              return jsonResponse({
+                ok: true,
+                imageUrl: `data:image/jpeg;base64,${b64}`,
+                mimeType: 'image/jpeg',
+                model: 'flux-1-schnell',
+                modelLabel: 'FLUX.1 Schnell · Cloudflare',
+                aspectRatio: safeRatio,
+              });
+            }
+            const ab = await cfRes.arrayBuffer();
+            const mime = ct.startsWith('image/') ? ct.split(';')[0] : 'image/png';
+            return jsonResponse({
+              ok: true,
+              imageUrl: `data:${mime};base64,${bytesToBase64(ab)}`,
+              mimeType: mime,
+              model: 'flux-1-schnell',
+              modelLabel: 'FLUX.1 Schnell · Cloudflare',
+              aspectRatio: safeRatio,
+            });
+          } catch (err) {
+            lastErrMsg = err instanceof Error ? err.message : String(err);
+            switchedFrom = 'FLUX.1 Schnell';
+          }
+        } else if (requestedModel === 'flux-1-schnell') {
+          switchedFrom = 'FLUX.1 Schnell (binding/anahtar yok)';
+        }
+      }
+
+      // Fallback: Pollinations.ai proxied as data URL (zero CORS issues)
+      try {
+        const {width, height} = ratioToDims(safeRatio);
+        const seed = Math.floor(Math.random() * 1_000_000_000);
+        const pUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
+          finalPrompt
+        )}?width=${width}&height=${height}&nologo=true&enhance=true&seed=${seed}`;
+        const pRes = await fetch(pUrl, {method: 'GET', headers: {Accept: 'image/*'}});
+        if (!pRes.ok) {
+          throw new Error(`Pollinations.ai HTTP ${pRes.status}`);
+        }
+        const pMime = (pRes.headers.get('content-type') || 'image/jpeg').split(';')[0];
+        if (!pMime.startsWith('image/')) {
+          throw new Error('Pollinations.ai geçersiz içerik döndürdü');
+        }
+        const ab = await pRes.arrayBuffer();
+        if (!ab.byteLength) throw new Error('Pollinations.ai boş görsel döndürdü');
+        return jsonResponse({
+          ok: true,
+          imageUrl: `data:${pMime};base64,${bytesToBase64(ab)}`,
+          mimeType: pMime,
+          model: 'pollinations',
+          modelLabel: 'Pollinations.ai',
+          aspectRatio: safeRatio,
+          switchedFrom,
+        });
+      } catch (err) {
+        const pMsg = err instanceof Error ? err.message : String(err);
         return jsonResponse(
           {
-            error: info.isRateLimit
-              ? 'Görsel modelleri için faturalandırmalı Gemini API anahtarı gerekiyor.'
-              : `Görsel üretilemedi: ${text.slice(0, 180)}`,
+            error: `Görsel üretilemedi: ${lastErrMsg ? `${lastErrMsg} · ` : ''}${pMsg}`.slice(0, 220),
           },
-          info.status === 429 ? 429 : 502
+          502
         );
       }
-      const data = (await res.json()) as {output_image?: {data?: string; mime_type?: string}};
-      if (!data.output_image?.data) {
-        return jsonResponse({error: 'Görsel çıktısı alınamadı.'}, 502);
-      }
-      const mimeType = data.output_image.mime_type || 'image/png';
-      return jsonResponse({
-        ok: true,
-        imageUrl: `data:${mimeType};base64,${data.output_image.data}`,
-        mimeType,
-        model: safeModel,
-        aspectRatio: safeRatio,
-      });
     }
 
     return jsonResponse({error: `API uç noktası bulunamadı: ${method} ${pathname}`}, 404);

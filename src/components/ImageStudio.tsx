@@ -45,9 +45,9 @@ export function ImageStudio({
   const [prompt, setPrompt] = useState('');
   const [stylePreset, setStylePreset] = useState(STYLES[1].id);
   const [aspectRatio, setAspectRatio] = useState('16:9');
-  const [model, setModel] = useState<'gemini-3.1-flash-lite-image' | 'gemini-nano-banana-3'>(
-    'gemini-3.1-flash-lite-image'
-  );
+  const [model, setModel] = useState<
+    'auto' | 'flux-1-schnell' | 'pollinations' | 'gemini-3.1-flash-lite-image' | 'gemini-nano-banana-3'
+  >('auto');
   const [sourceImage, setSourceImage] = useState<{data: string; mimeType: string; previewUrl: string} | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -112,6 +112,8 @@ export function ImageStudio({
         imageUrl?: string;
         error?: string;
         model?: string;
+        modelLabel?: string;
+        switchedFrom?: string;
         aspectRatio?: string;
         banned?: boolean;
         ban?: BanInfo;
@@ -134,7 +136,8 @@ export function ImageStudio({
         prompt: prompt.trim(),
         stylePreset: STYLES.find((s) => s.id === stylePreset)?.label || 'Doğal',
         aspectRatio: data.aspectRatio || aspectRatio,
-        model: data.model || model,
+        model: data.modelLabel || data.model || model,
+        switchedFrom: data.switchedFrom,
         imageUrl: data.imageUrl,
         createdAt: Date.now(),
       };
@@ -269,16 +272,26 @@ export function ImageStudio({
                 </div>
               </div>
               <div>
-                <span className="mb-2 block text-[12.5px] font-semibold text-slate-700">Model</span>
+                <span className="mb-2 block text-[12.5px] font-semibold text-slate-700">Motor</span>
                 <select
                   value={model}
                   onChange={(e) =>
-                    setModel(e.target.value as 'gemini-3.1-flash-lite-image' | 'gemini-nano-banana-3')
+                    setModel(
+                      e.target.value as
+                        | 'auto'
+                        | 'flux-1-schnell'
+                        | 'pollinations'
+                        | 'gemini-3.1-flash-lite-image'
+                        | 'gemini-nano-banana-3'
+                    )
                   }
                   className="w-full rounded-xl border border-slate-900/10 bg-white px-3 py-2 text-[12.5px] font-medium text-slate-800 outline-none focus:border-sky-500"
                 >
-                  <option value="gemini-3.1-flash-lite-image">Flash Lite Image (Hızlı)</option>
-                  <option value="gemini-nano-banana-3">Nano Banana 3 (HD)</option>
+                  <option value="auto">Otomatik (FLUX.1 Schnell → Pollinations)</option>
+                  <option value="flux-1-schnell">FLUX.1 Schnell · Cloudflare</option>
+                  <option value="pollinations">Pollinations.ai (Ücretsiz Yedek)</option>
+                  <option value="gemini-3.1-flash-lite-image">Gemini Flash Lite (Düzenleme)</option>
+                  <option value="gemini-nano-banana-3">Gemini Nano Banana 3 (HD)</option>
                 </select>
               </div>
             </div>
@@ -348,9 +361,10 @@ export function ImageStudio({
                       <p className="line-clamp-2 text-[12.5px] leading-relaxed text-slate-800">
                         {item.prompt}
                       </p>
-                      <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-500">
-                        <span>
-                          {item.stylePreset} · {item.aspectRatio}
+                      <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                        <span className="truncate">
+                          {item.model} · {item.stylePreset} · {item.aspectRatio}
+                          {item.switchedFrom ? ` (yedek)` : ''}
                         </span>
                         <div className="flex items-center gap-1">
                           <button

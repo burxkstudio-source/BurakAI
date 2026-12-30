@@ -114,6 +114,7 @@ export interface GeneratedImageItem {
   stylePreset: string;
   aspectRatio: string;
   model: string;
+  switchedFrom?: string;
   imageUrl: string;
   createdAt: number;
 }
@@ -140,18 +141,19 @@ export interface AppSettings {
   systemInstruction: string;
   ambientEffects: 'high' | 'balanced' | 'off';
   soundEnabled: boolean;
+  modelSliderValue: number;
 }
 
 export const DEFAULT_MODEL_ORDER = [
-  'gemini-helium',
-  'gemini-4-hydrogen',
   'qwen/qwen3.8-27b',
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
   'allam-2-7b',
-  'gpt-4.1-mini',
-  'gpt-4o-mini',
   'gemini-3.5-flash-lite',
+  'gpt-4o-mini',
+  'gpt-4.1-mini',
+  'gemini-helium',
+  'gemini-4-hydrogen',
 ];
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -161,6 +163,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   systemInstruction: '',
   ambientEffects: 'high',
   soundEnabled: true,
+  modelSliderValue: 50,
 };
 
 export const DEFAULT_PROFILE: UserProfile = {

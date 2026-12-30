@@ -26,39 +26,13 @@ export interface PoolModelStats {
 
 export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
   {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
-    provider: 'gemini',
-    tier: 'Birincil',
-    description: 'En dengeli kalite, görsel analiz ve yüksek günlük kullanım limiti.',
-    qualityRank: 1,
-    limitLabel: 'Yüksek Limit',
-    supportsSearch: true,
-    supportsThinking: true,
-    supportsVision: true,
-    defaultThinkingLevel: 'low',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    provider: 'gemini',
-    tier: 'Yedek',
-    description: 'Güçlü akıl yürütme, kodlama ve karmaşık analizler için akıllı yedek.',
-    qualityRank: 2,
-    limitLabel: 'Geniş Limit',
-    supportsSearch: true,
-    supportsThinking: true,
-    supportsVision: true,
-    defaultThinkingLevel: 'low',
-  },
-  {
     id: 'qwen/qwen3.8-27b',
     label: 'Qwen 3.8 27B · Groq',
     provider: 'groq',
     tier: 'Birincil',
-    description: 'Ana model adayı — Groq üzerinde yüksek kalite, kodlama ve hızlı yanıt.',
-    qualityRank: 3,
-    limitLabel: 'Ana Aday · Hızlı',
+    description: 'Varsayılan ana model — Groq üzerinde yüksek kalite, kodlama ve hızlı yanıt.',
+    qualityRank: 1,
+    limitLabel: 'Varsayılan · Hızlı',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
@@ -68,9 +42,9 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'GPT-OSS 120B · Groq',
     provider: 'groq',
     tier: 'Yedek',
-    description: 'Güçlü alternatif — derin akıl yürütme ve karmaşık görevler için büyük model.',
-    qualityRank: 4,
-    limitLabel: 'Güçlü Alternatif',
+    description: 'Güçlü Groq alternatifi — akıl yürütme ve kodlama için büyük model.',
+    qualityRank: 2,
+    limitLabel: 'Güçlü Groq',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
@@ -80,8 +54,8 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'GPT-OSS 20B · Groq',
     provider: 'groq',
     tier: 'Yedek',
-    description: 'Yedek model — hızlı yanıt süresi ve dengeli kalite kapasitesi.',
-    qualityRank: 5,
+    description: 'Hızlı Groq yedek modeli — dengeli kalite ve düşük gecikme.',
+    qualityRank: 3,
     limitLabel: 'Yedek · Hızlı',
     supportsSearch: false,
     supportsThinking: false,
@@ -92,12 +66,37 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'ALLaM 2 7B · Groq',
     provider: 'groq',
     tier: 'Kota Kalkanı',
-    description: 'Ek alternatif — anlık yanıt ve kesintisiz kota koruması.',
-    qualityRank: 6,
-    limitLabel: 'Ek Alternatif',
+    description: 'En hızlı Groq modeli — basit sorular ve kesintisiz kota koruması.',
+    qualityRank: 4,
+    limitLabel: 'Ultra Hızlı',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    provider: 'gemini',
+    tier: 'Kota Kalkanı',
+    description: 'Ekonomik görsel analiz ve web arama yedek modeli.',
+    qualityRank: 5,
+    limitLabel: 'Ekonomik Yedek',
+    supportsSearch: true,
+    supportsThinking: true,
+    supportsVision: true,
+    defaultThinkingLevel: 'minimal',
+  },
+  {
+    id: 'gpt-4o-mini',
+    label: 'GPT-4o Mini · OpenAI',
+    provider: 'openai',
+    tier: 'Kota Kalkanı',
+    description: 'Hızlı, ekonomik ve görsel destekli OpenAI yedek modeli.',
+    qualityRank: 6,
+    limitLabel: 'Geniş Limit',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: true,
   },
   {
     id: 'gpt-4.1-mini',
@@ -112,29 +111,30 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     supportsVision: true,
   },
   {
-    id: 'gpt-4o-mini',
-    label: 'GPT-4o Mini · OpenAI',
-    provider: 'openai',
-    tier: 'Kota Kalkanı',
-    description: 'Hızlı, ekonomik ve görsel destekli OpenAI yedek modeli.',
-    qualityRank: 8,
-    limitLabel: 'Geniş Limit',
-    supportsSearch: false,
-    supportsThinking: false,
-    supportsVision: true,
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
     provider: 'gemini',
-    tier: 'Kota Kalkanı',
-    description: 'Kesintisiz sohbet için ultra hızlı ve en yüksek kota kapasiteli model.',
-    qualityRank: 9,
-    limitLabel: 'Maksimum Limit',
+    tier: 'Yedek',
+    description: 'Yüksek model — yalnızca Derin Düşünme veya manuel seçimde kullanılır.',
+    qualityRank: 8,
+    limitLabel: 'Derin · Manuel',
     supportsSearch: true,
     supportsThinking: true,
     supportsVision: true,
-    defaultThinkingLevel: 'minimal',
+    defaultThinkingLevel: 'low',
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    provider: 'gemini',
+    tier: 'Yedek',
+    description: 'Yüksek akıl yürütme — yalnızca Derin Düşünme veya manuel seçimde kullanılır.',
+    qualityRank: 9,
+    limitLabel: 'Derin · Manuel',
+    supportsSearch: true,
+    supportsThinking: true,
+    supportsVision: true,
+    defaultThinkingLevel: 'low',
   },
 ];
 
@@ -217,10 +217,11 @@ export function getOrderedCandidates(
   preferredOrder?: string[],
   pinnedModelId?: string | null,
   autoFailover = true,
-  options?: {requireVision?: boolean}
+  options?: {requireVision?: boolean; strictOrder?: boolean}
 ): PoolModelMeta[] {
   const byId = new Map(DEFAULT_POOL_MODELS.map((m) => [m.id, m]));
   const needVision = Boolean(options?.requireVision);
+  const strictOrder = Boolean(options?.strictOrder);
 
   let ordered: PoolModelMeta[] = [];
   if (pinnedModelId && byId.has(pinnedModelId)) {
@@ -240,7 +241,7 @@ export function getOrderedCandidates(
       }
     }
   } else {
-    if (preferredOrder && Array.isArray(preferredOrder)) {
+    if (preferredOrder && Array.isArray(preferredOrder) && preferredOrder.length > 0) {
       for (const id of preferredOrder) {
         const m = byId.get(id);
         if (m && !ordered.some((o) => o.id === m.id)) {
@@ -248,9 +249,12 @@ export function getOrderedCandidates(
         }
       }
     }
-    for (const m of DEFAULT_POOL_MODELS) {
-      if (!ordered.some((o) => o.id === m.id)) {
-        ordered.push(m);
+    // Only append extra models outside preferredOrder when NOT strict (or when vision requires a vision model)
+    if (!strictOrder || needVision || ordered.length === 0) {
+      for (const m of DEFAULT_POOL_MODELS) {
+        if (!ordered.some((o) => o.id === m.id)) {
+          ordered.push(m);
+        }
       }
     }
     if (!autoFailover) {
@@ -260,7 +264,12 @@ export function getOrderedCandidates(
 
   // Only attempt configured providers; fall back to full list if none configured so caller gets clear error
   const configured = ordered.filter((m) => isProviderConfigured(m.provider));
-  const pool = configured.length > 0 ? configured : ordered;
+  const pool =
+    configured.length > 0
+      ? configured
+      : DEFAULT_POOL_MODELS.filter((m) => isProviderConfigured(m.provider)).length > 0
+        ? DEFAULT_POOL_MODELS.filter((m) => isProviderConfigured(m.provider))
+        : ordered;
 
   // If image attachment is present, prioritize vision-capable models first
   const capabilityFiltered = needVision

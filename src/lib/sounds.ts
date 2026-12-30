@@ -69,3 +69,23 @@ export function playCoinReward() {
 export function playSoftClick() {
   playTone(520, 0.035, 'sine', 0.035, 380);
 }
+
+export function playPowerBreakaway(mode: 'deep' | 'fast') {
+  if (mode === 'deep') {
+    // Deep resonant bass drop + crystalline violet chord shimmer
+    playTone(115, 0.34, 'triangle', 0.085, 48);
+    playTone(220, 0.28, 'sine', 0.055, 165);
+    setTimeout(() => playTone(392, 0.24, 'triangle', 0.06, 523.25), 40);
+    setTimeout(() => playTone(587.33, 0.3, 'sine', 0.055, 784), 90);
+  } else {
+    // Crisp electric turbo sweep + sparkling cyan ping
+    playTone(320, 0.16, 'sawtooth', 0.04, 960);
+    playTone(480, 0.22, 'triangle', 0.065, 1180);
+    setTimeout(() => playTone(1046.5, 0.24, 'sine', 0.06, 1568), 55);
+  }
+}
+
+export function playPowerSnapBack() {
+  playTone(260, 0.09, 'sine', 0.045, 160);
+}
+

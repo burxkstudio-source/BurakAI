@@ -3,6 +3,7 @@ import {createPortal} from 'react-dom';
 
 interface AmbientBackdropProps {
   intensity: 'high' | 'balanced' | 'off';
+  paused?: boolean;
 }
 
 interface Ripple {
@@ -11,14 +12,14 @@ interface Ripple {
   y: number;
 }
 
-export function AmbientBackdrop({intensity}: AmbientBackdropProps) {
+export function AmbientBackdrop({intensity, paused: pausedProp = false}: AmbientBackdropProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const glowRef = useRef<HTMLDivElement | null>(null);
   const [ripples, setRipples] = useState<Ripple[]>([]);
   const nextIdRef = useRef(1);
 
   useEffect(() => {
-    if (intensity === 'off') return;
+    if (intensity === 'off' || pausedProp) return;
     const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (prefersReduced) return;
 
@@ -211,7 +212,7 @@ export function AmbientBackdrop({intensity}: AmbientBackdropProps) {
       window.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [intensity]);
+  }, [intensity, pausedProp]);
 
   if (intensity === 'off') {
     return <div className="pointer-events-none fixed inset-0 z-0 bg-[#F8FAFD]" aria-hidden="true" />;

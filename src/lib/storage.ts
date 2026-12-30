@@ -106,20 +106,34 @@ export function loadSettings(): AppSettings {
   const savedOrder = Array.isArray(stored.preferredModelOrder)
     ? stored.preferredModelOrder.filter((id) => allowedIds.has(id))
     : [];
-  const mergedOrder = [
-    ...savedOrder,
-    ...DEFAULT_SETTINGS.preferredModelOrder.filter((id) => !savedOrder.includes(id)),
-  ];
+  const isLegacyGeminiFirst =
+    Array.isArray(stored.preferredModelOrder) &&
+    (stored.preferredModelOrder[0] === 'gemini-helium' ||
+      stored.preferredModelOrder[0] === 'gemini-4-hydrogen');
+
+  const mergedOrder = isLegacyGeminiFirst
+    ? [...DEFAULT_SETTINGS.preferredModelOrder]
+    : [
+        ...savedOrder,
+        ...DEFAULT_SETTINGS.preferredModelOrder.filter((id) => !savedOrder.includes(id)),
+      ];
   const pinnedModelId =
     stored.pinnedModelId && allowedIds.has(stored.pinnedModelId)
       ? stored.pinnedModelId
       : null;
+
+  const rawSlider = stored.modelSliderValue;
+  const modelSliderValue =
+    typeof rawSlider === 'number' && Number.isFinite(rawSlider)
+      ? Math.max(0, Math.min(100, rawSlider))
+      : DEFAULT_SETTINGS.modelSliderValue;
 
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
     preferredModelOrder: mergedOrder,
     pinnedModelId,
+    modelSliderValue,
   };
 }
 
