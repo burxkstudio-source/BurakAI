@@ -5,7 +5,6 @@ import path from 'path';
 import {fileURLToPath} from 'url';
 import {GoogleGenAI, LiveServerMessage, Modality} from '@google/genai';
 import {WebSocketServer} from 'ws';
-import {createServer as createViteServer} from 'vite';
 import {
   classifyError,
   getOrderedCandidates,
@@ -22,21 +21,38 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Shared server-side Gemini client
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
-});
+// Lazy server-side Gemini clients (avoids boot warnings and reads runtime env)
+let cachedAi: GoogleGenAI | null = null;
+let cachedLiveAi: GoogleGenAI | null = null;
 
-// Dedicated v1beta client for Live API
-const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
-});
+function getAi(): GoogleGenAI {
+  if (!cachedAi) {
+    cachedAi = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
+    });
+  }
+  return cachedAi;
+}
+
+function getLiveAi(): GoogleGenAI {
+  if (!cachedLiveAi) {
+    cachedLiveAi = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: 'v1beta',
+      httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
+    });
+  }
+  return cachedLiveAi;
+}
 
 const app = express();
 app.use(express.json({limit: '16mb'}));
+
+app.options('/api/*', (_req, res) => {
+  res.setHeader('Allow', 'GET, POST, OPTIONS');
+  res.status(204).end();
+});
 
 const DEFAULT_SYSTEM_INSTRUCTION = `Sen burakai-rebuilded'sın — Burak Eren Kısa'nın sıfırdan yenileyerek geliştirdiği modern, hızlı, zeki ve samimi Türkçe yapay zeka çalışma alanı asistanısın.
 - Varsayılan olarak kullanıcının dilinde (Türkçe) doğal, akıcı ve net yanıtlar ver.
@@ -241,6 +257,7 @@ app.post('/api/chat/stream', async (req, res) => {
         };
       }
 
+      const ai = getAi();
       const stream = (await ai.interactions.create(
         requestPayload as unknown as Parameters<typeof ai.interactions.create>[0]
       )) as unknown as AsyncIterable<Record<string, unknown>>;
@@ -355,6 +372,13 @@ app.post('/api/chat/stream', async (req, res) => {
   }
 });
 
+app.all('/api/chat/stream', (req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS');
+  res.status(405).json({
+    error: `/api/chat/stream yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`,
+  });
+});
+
 // Web Oluşturucu: generate a complete standalone HTML page with Tailwind CDN via Model Pool
 app.post('/api/builder/generate', async (req, res) => {
   if (!process.env.GEMINI_API_KEY) {
@@ -396,7 +420,7 @@ Kurallar:
     const startTime = Date.now();
     recordAttempt(candidate.id);
     try {
-      const interaction = await ai.interactions.create({
+      const interaction = await getAi().interactions.create({
         model: candidate.id,
         input: userInput,
         system_instruction: builderSystem,
@@ -489,7 +513,7 @@ app.post('/api/image/generate', async (req, res) => {
     : finalPrompt;
 
   try {
-    const interaction = await ai.interactions.create({
+    const interaction = await getAi().interactions.create({
       model: safeModel,
       input: inputPayload,
       response_format: {
@@ -550,11 +574,11 @@ wss.on('connection', async (clientWs, request) => {
   const reqUrl = new URL(request.url || '/live', `http://${request.headers.host || 'localhost'}`);
   const requestedVoice = reqUrl.searchParams.get('voice') || 'Zephyr';
   const voiceName = allowedVoices.has(requestedVoice) ? requestedVoice : 'Zephyr';
-  let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+  let session: Awaited<ReturnType<ReturnType<typeof getLiveAi>['live']['connect']>> | null = null;
   let closed = false;
 
   try {
-    session = await liveAi.live.connect({
+    session = await getLiveAi().live.connect({
       model: 'gemini-4-live',
       config: {
         responseModalities: [Modality.AUDIO],
@@ -649,6 +673,7 @@ wss.on('connection', async (clientWs, request) => {
 
 async function startServer() {
   if (!isProduction) {
+    const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

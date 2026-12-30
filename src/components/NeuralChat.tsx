@@ -454,6 +454,11 @@ export function NeuralChat({
       });
 
       if (!response.ok || !response.body) {
+        if (response.status === 405) {
+          throw new Error(
+            'Sohbet sunucusuna ulaşılamadı (HTTP 405). Bu sayfa şu an yalnızca ön yüz (statik) olarak çalışıyor olabilir — canlı uygulama/Dev bağlantısından veya Node.js sunucusunu (npm start) başlatarak açmalısın.'
+          );
+        }
         const errData = (await response.json().catch(() => ({}))) as {error?: string};
         throw new Error(errData.error || `Sunucu hatası (${response.status})`);
       }

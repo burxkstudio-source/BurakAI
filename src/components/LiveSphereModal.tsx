@@ -637,7 +637,14 @@ export function LiveSphereModal({
             autoFailover: true,
           }),
         });
-        if (!res.ok || !res.body) throw new Error('Ses yanıtı alınamadı.');
+        if (!res.ok || !res.body) {
+          if (res.status === 405) {
+            throw new Error(
+              'Sunucu /api/chat/stream için POST isteğini reddetti (405). Canlı Node.js sunucusu açık olan bağlantıyı kullan.'
+            );
+          }
+          throw new Error('Ses yanıtı alınamadı.');
+        }
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
