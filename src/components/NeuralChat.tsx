@@ -447,7 +447,9 @@ export function NeuralChat({
       searchEnabled: searchActive,
     };
 
-    const historyForApi = [...messages, userMsg].map((m) => ({
+    const rawHistory = [...messages, userMsg];
+    const cappedHistory = usingDeepMode ? rawHistory.slice(-6) : rawHistory;
+    const historyForApi = cappedHistory.map((m) => ({
       role: m.role,
       content: m.content,
       attachments: m.attachments
@@ -504,6 +506,7 @@ export function NeuralChat({
     try {
       const response = await fetch('/api/chat/stream', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,

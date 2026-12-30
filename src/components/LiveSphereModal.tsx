@@ -2,6 +2,7 @@ import {useCallback, useEffect, useRef, useState} from 'react';
 import {Mic, MicOff, PhoneOff, Radio, Send, Volume2, X} from 'lucide-react';
 import type {AppSettings, BanInfo} from '../types';
 import {COIN_COSTS} from '../types';
+import {FAST_MODEL_ORDER} from '../lib/modelModes';
 
 interface LiveSphereModalProps {
   open: boolean;
@@ -112,6 +113,10 @@ export function LiveSphereModal({
   const liveChargedRef = useRef(false);
 
   const recognitionRef = useRef<{stop: () => void} | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const silenceMonitorRef = useRef<number | null>(null);
+  const recorderCancelledRef = useRef(false);
   const poolHistoryRef = useRef<Array<{role: 'user' | 'assistant'; content: string}>>([]);
 
   useEffect(() => {
@@ -138,6 +143,20 @@ export function LiveSphereModal({
 
   const cleanupConnections = useCallback(() => {
     stopAllAudio();
+    if (silenceMonitorRef.current !== null) {
+      window.clearInterval(silenceMonitorRef.current);
+      silenceMonitorRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      recorderCancelledRef.current = true;
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+    recordedChunksRef.current = [];
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -642,6 +661,7 @@ export function LiveSphereModal({
       try {
         const res = await fetch('/api/chat/stream', {
           method: 'POST',
+          credentials: 'include',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${authToken}`,
@@ -650,7 +670,8 @@ export function LiveSphereModal({
             messages,
             systemInstruction:
               'Sen Canlı Küre sesli asistanısın. Yanıtlarını sesli okunmaya uygun, kısa (1-3 cümle), akıcı ve samimi Türkçe olarak ver. Markdown işareti kullanma.',
-            preferredOrder: settings.preferredModelOrder,
+            preferredOrder: FAST_MODEL_ORDER,
+            strictOrder: true,
             autoFailover: true,
           }),
         });
@@ -743,12 +764,10 @@ export function LiveSphereModal({
         setState('error');
       }
     },
-    [authToken, cleanupConnections, coins, onBanned, onClose, onSpendCoins, onUnauthorized, settings.preferredModelOrder]
+    [authToken, cleanupConnections, coins, onBanned, onClose, onSpendCoins, onUnauthorized]
   );
 
-  const startPoolListening = useCallback(() => {
-    cleanupConnections();
-    setErrorMsg(null);
+  const startBrowserSpeechFallback = useCallback(() => {
     const w = window as unknown as {
       SpeechRecognition?: new () => {
         lang: string;
@@ -775,6 +794,7 @@ export function LiveSphereModal({
     const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!SR) {
       setErrorMsg('Tarayıcı ses tanımayı desteklemiyor. Aşağıdan yazarak konuşabilirsin.');
+      stateRef.current = 'error';
       setState('error');
       return;
     }
@@ -797,18 +817,242 @@ export function LiveSphereModal({
       if (finalText.trim()) {
         askViaPoolVoice(finalText.trim());
       } else {
+        stateRef.current = 'idle';
         setState('idle');
       }
     };
     rec.onerror = () => {
       setErrorMsg('Mikrofon dinlenemedi.');
+      stateRef.current = 'error';
       setState('error');
     };
 
     recognitionRef.current = rec;
+    stateRef.current = 'listening';
     setState('listening');
     rec.start();
-  }, [askViaPoolVoice, cleanupConnections]);
+  }, [askViaPoolVoice]);
+
+  const finishPoolRecording = useCallback(() => {
+    if (silenceMonitorRef.current !== null) {
+      window.clearInterval(silenceMonitorRef.current);
+      silenceMonitorRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      recorderCancelledRef.current = false;
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    } else if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const startPoolListening = useCallback(async () => {
+    cleanupConnections();
+    setErrorMsg(null);
+    setUserTranscript('');
+
+    if (typeof coins === 'number' && coins < COIN_COSTS.voice) {
+      setErrorMsg(`Yetersiz Coin! Sesli yanıt için en az ${COIN_COSTS.voice} Coin gerekiyor.`);
+      stateRef.current = 'error';
+      setState('error');
+      return;
+    }
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      startBrowserSpeechFallback();
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      micStreamRef.current = stream;
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          const inputCtx = new AudioCtx();
+          inputCtxRef.current = inputCtx;
+          await inputCtx.resume().catch(() => {});
+          const src = inputCtx.createMediaStreamSource(stream);
+          const analyser = inputCtx.createAnalyser();
+          analyser.fftSize = 128;
+          src.connect(analyser);
+          analyserRef.current = analyser;
+        } catch {
+          // Visualization optional
+        }
+      }
+
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      const chosenMime = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, {mimeType: chosenMime})
+        : new MediaRecorder(stream);
+
+      recorderCancelledRef.current = false;
+      recordedChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recordedChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        if (silenceMonitorRef.current !== null) {
+          window.clearInterval(silenceMonitorRef.current);
+          silenceMonitorRef.current = null;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        if (micStreamRef.current === stream) {
+          micStreamRef.current = null;
+        }
+        analyserRef.current = null;
+        if (inputCtxRef.current) {
+          inputCtxRef.current.close().catch(() => {});
+          inputCtxRef.current = null;
+        }
+
+        if (recorderCancelledRef.current) return;
+
+        const audioMime = recorder.mimeType || chosenMime || 'audio/webm';
+        const blob = new Blob(recordedChunksRef.current, {type: audioMime});
+        recordedChunksRef.current = [];
+
+        if (blob.size < 256) {
+          stateRef.current = 'idle';
+          setState('idle');
+          return;
+        }
+
+        stateRef.current = 'thinking';
+        setState('thinking');
+        setUserTranscript('Ses çözümleniyor (Groq Whisper)...');
+
+        try {
+          const sttRes = await fetch('/api/voice/transcribe', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': audioMime,
+              'X-Audio-Mime': audioMime,
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: blob,
+          });
+          const sttData = (await sttRes.json().catch(() => ({}))) as {
+            ok?: boolean;
+            text?: string;
+            error?: string;
+            banned?: boolean;
+            ban?: BanInfo;
+          };
+          if (sttRes.status === 403 && sttData.banned && sttData.ban) {
+            cleanupConnections();
+            onClose();
+            onBanned(sttData.ban);
+            return;
+          }
+          if (sttRes.status === 401) {
+            cleanupConnections();
+            onClose();
+            onUnauthorized();
+            return;
+          }
+          if (!sttRes.ok) {
+            if (sttRes.status === 503) {
+              startBrowserSpeechFallback();
+              return;
+            }
+            throw new Error(sttData.error || 'Ses çözümlenemedi.');
+          }
+          const transcript = (sttData.text || '').trim();
+          if (!transcript) {
+            setUserTranscript('');
+            stateRef.current = 'idle';
+            setState('idle');
+            return;
+          }
+          await askViaPoolVoice(transcript);
+        } catch (err) {
+          stateRef.current = 'error';
+          setErrorMsg(err instanceof Error ? err.message : 'Ses algılama hatası');
+          setState('error');
+        }
+      };
+
+      recorder.start(250);
+      stateRef.current = 'listening';
+      setState('listening');
+
+      // Auto-stop shortly after user finishes speaking (only once speech energy is heard)
+      const startedAt = Date.now();
+      let heardVoice = false;
+      let silenceMs = 0;
+      const freq = new Uint8Array(64);
+      silenceMonitorRef.current = window.setInterval(() => {
+        if (stateRef.current !== 'listening' || !mediaRecorderRef.current) return;
+        const elapsed = Date.now() - startedAt;
+        if (elapsed > 20000) {
+          finishPoolRecording();
+          return;
+        }
+        if (analyserRef.current && !mutedRef.current) {
+          analyserRef.current.getByteFrequencyData(freq);
+          let sum = 0;
+          for (let i = 0; i < freq.length; i++) sum += freq[i];
+          const avg = sum / freq.length;
+          if (avg > 14) {
+            heardVoice = true;
+            silenceMs = 0;
+          } else if (heardVoice) {
+            silenceMs += 150;
+            if (silenceMs >= 1650 && elapsed > 900) {
+              finishPoolRecording();
+            }
+          }
+        }
+      }, 150);
+    } catch {
+      startBrowserSpeechFallback();
+    }
+  }, [
+    askViaPoolVoice,
+    authToken,
+    cleanupConnections,
+    coins,
+    finishPoolRecording,
+    onBanned,
+    onClose,
+    onUnauthorized,
+    startBrowserSpeechFallback,
+  ]);
 
   useEffect(() => {
     if (!open) {
@@ -999,6 +1243,16 @@ export function LiveSphereModal({
             </button>
           ) : (
             <>
+              {mode === 'pool' && state === 'listening' && (
+                <button
+                  type="button"
+                  onClick={finishPoolRecording}
+                  className="btn-liquid-primary inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-[13.5px] font-semibold"
+                >
+                  <Send className="h-4 w-4" />
+                  Bitir ve Gönder
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setMuted((m) => !m)}

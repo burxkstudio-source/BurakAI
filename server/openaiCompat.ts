@@ -70,21 +70,47 @@ export async function* streamOpenAiCompat(params: {
   systemInstruction: string;
   messages: OpenAiIncomingMessage[];
   includeVision: boolean;
+  signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
   const {url, key} = getEndpointAndKey(params.provider);
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${key}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: params.model,
-      messages: buildMessages(params.systemInstruction, params.messages, params.includeVision),
-      stream: true,
-      temperature: 0.7,
-    }),
-  });
+  const controller = new AbortController();
+  const timeoutMs = params.provider === 'groq' ? 8000 : 15000;
+  const connectTimer = setTimeout(() => {
+    controller.abort(new Error(`408 ${params.provider.toUpperCase()} zaman aşımı (${timeoutMs}ms)`));
+  }, timeoutMs);
+
+  const onExternalAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) {
+      clearTimeout(connectTimer);
+      controller.abort(params.signal.reason);
+    } else {
+      params.signal.addEventListener('abort', onExternalAbort, {once: true});
+    }
+  }
+
+  let res: globalThis.Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${key}`,
+        'Content-Type': 'application/json',
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: params.model,
+        messages: buildMessages(params.systemInstruction, params.messages, params.includeVision),
+        stream: true,
+        temperature: 0.7,
+      }),
+    });
+  } finally {
+    clearTimeout(connectTimer);
+    if (params.signal) {
+      params.signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 
   if (!res.ok || !res.body) {
     const bodyText = await res.text().catch(() => '');
@@ -95,31 +121,35 @@ export async function* streamOpenAiCompat(params: {
   const decoder = new TextDecoder();
   let buffer = '';
 
-  while (true) {
-    const {done, value} = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, {stream: true});
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, {stream: true});
 
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
 
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line.startsWith('data:')) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-      try {
-        const parsed = JSON.parse(payload) as {
-          choices?: Array<{delta?: {content?: string}}>;
-        };
-        const delta = parsed.choices?.[0]?.delta?.content;
-        if (typeof delta === 'string' && delta.length > 0) {
-          yield delta;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(payload) as {
+            choices?: Array<{delta?: {content?: string}}>;
+          };
+          const delta = parsed.choices?.[0]?.delta?.content;
+          if (typeof delta === 'string' && delta.length > 0) {
+            yield delta;
+          }
+        } catch {
+          // Ignore partial/malformed SSE chunk
         }
-      } catch {
-        // Ignore partial/malformed SSE chunk
       }
     }
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -130,12 +160,14 @@ export async function generateOpenAiCompatText(params: {
   userPrompt: string;
 }): Promise<string> {
   const {url, key} = getEndpointAndKey(params.provider);
+  const timeoutMs = params.provider === 'groq' ? 16000 : 25000;
   const res = await fetch(url, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
     },
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
       model: params.model,
       messages: [

@@ -157,13 +157,51 @@ export function extractClientIp(req: Request): string {
   return remote.replace(/^::ffff:/, '');
 }
 
-export function extractBearerToken(req: Request): string | null {
+export const SESSION_COOKIE_NAME = 'burakai_session';
+
+export function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const raw of parts) {
+    const idx = raw.indexOf('=');
+    if (idx <= 0) continue;
+    const key = raw.slice(0, idx).trim();
+    if (key === name) {
+      const val = raw.slice(idx + 1).trim();
+      try {
+        return val ? decodeURIComponent(val) : null;
+      } catch {
+        return val || null;
+      }
+    }
+  }
+  return null;
+}
+
+export function buildSessionCookieHeader(
+  token: string | null,
+  req: Pick<Request, 'secure' | 'headers'>
+): string {
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const isHttps = Boolean(req.secure || proto.includes('https'));
+  const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
+  if (!token) {
+    return `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; ${sameSite}`;
+  }
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; ${sameSite}`;
+}
+
+export function extractBearerToken(req: Pick<Request, 'headers'>): string | null {
   const auth = req.headers.authorization;
   if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
     const token = auth.slice(7).trim();
-    return token || null;
+    if (token) return token;
   }
-  return null;
+  return parseCookieValue(
+    typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined,
+    SESSION_COOKIE_NAME
+  );
 }
 
 export async function checkActiveIpBan(ip: string): Promise<ActiveBanInfo | null> {
@@ -212,7 +250,21 @@ export async function authenticateToken(
   token: string | null,
   ip: string
 ): Promise<{ok: true; auth: AuthResult} | {ok: false; status: number; error: string; ban?: ActiveBanInfo}> {
-  const ipBan = await checkActiveIpBan(ip);
+  if (!token) {
+    const ipBan = await checkActiveIpBan(ip);
+    if (ipBan) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'IP adresiniz geçici veya kalıcı olarak engellendi.',
+        ban: ipBan,
+      };
+    }
+    return {ok: false, status: 401, error: 'Oturum açmanız gerekiyor.'};
+  }
+
+  const tokenHash = hashSessionToken(token);
+  const [ipBan, session] = await Promise.all([checkActiveIpBan(ip), findSession(tokenHash)]);
   if (ipBan) {
     return {
       ok: false,
@@ -222,12 +274,6 @@ export async function authenticateToken(
     };
   }
 
-  if (!token) {
-    return {ok: false, status: 401, error: 'Oturum açmanız gerekiyor.'};
-  }
-
-  const tokenHash = hashSessionToken(token);
-  const session = await findSession(tokenHash);
   if (!session || session.expires_at <= Date.now()) {
     return {ok: false, status: 401, error: 'Oturum süresi doldu. Lütfen tekrar giriş yapın.'};
   }

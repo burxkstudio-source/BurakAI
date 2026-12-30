@@ -69,6 +69,7 @@ const memMessages: DbMessage[] = [];
 const memSessions = new Map<string, DbSession>();
 
 let schemaInitialized = false;
+let schemaPromise: Promise<void> | null = null;
 
 async function d1Query<T = Record<string, unknown>>(
   sql: string,
@@ -105,52 +106,85 @@ async function d1Query<T = Record<string, unknown>>(
 
 export async function ensureD1Schema(): Promise<void> {
   if (!isD1Configured() || schemaInitialized) return;
-  const statements = [
-    `CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      username TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'user',
-      created_at INTEGER NOT NULL,
-      last_login_at INTEGER,
-      last_ip TEXT,
-      is_banned INTEGER NOT NULL DEFAULT 0,
-      ban_until INTEGER,
-      ban_reason TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS ip_bans (
-      ip TEXT PRIMARY KEY,
-      username TEXT,
-      ban_until INTEGER,
-      ban_reason TEXT,
-      created_at INTEGER NOT NULL,
-      created_by TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS messages (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      username TEXT NOT NULL,
-      role TEXT NOT NULL,
-      content TEXT NOT NULL,
-      model_id TEXT,
-      provider TEXT,
-      ip TEXT,
-      created_at INTEGER NOT NULL
-    )`,
-    `CREATE TABLE IF NOT EXISTS sessions (
-      token_hash TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      username TEXT NOT NULL,
-      ip TEXT,
-      expires_at INTEGER NOT NULL,
-      created_at INTEGER NOT NULL
-    )`,
-  ];
+  if (schemaPromise) return schemaPromise;
 
-  for (const sql of statements) {
-    await d1Query(sql);
-  }
-  schemaInitialized = true;
+  schemaPromise = (async () => {
+    try {
+      const existing = await d1Query<{name: string}>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('users','ip_bans','messages','sessions')"
+      );
+      if (existing.length >= 4) {
+        schemaInitialized = true;
+        return;
+      }
+
+      const existingSet = new Set(existing.map((r) => r.name));
+      const statements: Array<[string, string]> = [
+        [
+          'users',
+          `CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'user',
+            created_at INTEGER NOT NULL,
+            last_login_at INTEGER,
+            last_ip TEXT,
+            is_banned INTEGER NOT NULL DEFAULT 0,
+            ban_until INTEGER,
+            ban_reason TEXT
+          )`,
+        ],
+        [
+          'ip_bans',
+          `CREATE TABLE IF NOT EXISTS ip_bans (
+            ip TEXT PRIMARY KEY,
+            username TEXT,
+            ban_until INTEGER,
+            ban_reason TEXT,
+            created_at INTEGER NOT NULL,
+            created_by TEXT
+          )`,
+        ],
+        [
+          'messages',
+          `CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            model_id TEXT,
+            provider TEXT,
+            ip TEXT,
+            created_at INTEGER NOT NULL
+          )`,
+        ],
+        [
+          'sessions',
+          `CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            ip TEXT,
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+          )`,
+        ],
+      ];
+
+      for (const [name, sql] of statements) {
+        if (!existingSet.has(name)) {
+          await d1Query(sql);
+        }
+      }
+      schemaInitialized = true;
+    } finally {
+      schemaPromise = null;
+    }
+  })();
+
+  return schemaPromise;
 }
 
 export async function countUsers(): Promise<number> {

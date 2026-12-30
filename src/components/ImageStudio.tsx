@@ -11,6 +11,64 @@ import {
 import type {BanInfo, GeneratedImageItem} from '../types';
 import {COIN_COSTS} from '../types';
 import {loadGallery, saveGallery} from '../lib/storage';
+import {deleteImageBlob, getImageBlob, saveImageBlob} from '../lib/imageBlobStore';
+
+async function resizeReferenceImage(file: File): Promise<{data: string; mimeType: string; previewUrl: string}> {
+  const rawUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Görsel okunamadı'));
+      el.src = rawUrl;
+    });
+    const maxEdge = 768;
+    const w = img.naturalWidth || img.width || maxEdge;
+    const h = img.naturalHeight || img.height || maxEdge;
+    const scale = Math.min(1, maxEdge / Math.max(w, h));
+    const tw = Math.max(1, Math.round(w * scale));
+    const th = Math.max(1, Math.round(h * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas bağlamı yok');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, tw, th);
+    ctx.drawImage(img, 0, 0, tw, th);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/jpeg', 0.85));
+    const previewUrl = blob ? URL.createObjectURL(blob) : rawUrl;
+    if (blob && previewUrl !== rawUrl) URL.revokeObjectURL(rawUrl);
+    return {
+      data: dataUrl.split(',')[1] || '',
+      mimeType: 'image/jpeg',
+      previewUrl,
+    };
+  } catch {
+    URL.revokeObjectURL(rawUrl);
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    return {
+      data: dataUrl.split(',')[1] || '',
+      mimeType: file.type || 'image/jpeg',
+      previewUrl: dataUrl,
+    };
+  }
+}
+
+function decodeHeaderValue(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 interface ImageStudioProps {
   seedPrompt?: string;
@@ -51,9 +109,16 @@ export function ImageStudio({
   const [sourceImage, setSourceImage] = useState<{data: string; mimeType: string; previewUrl: string} | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [gallery, setGallery] = useState<GeneratedImageItem[]>(() => loadGallery());
+  const [gallery, setGallery] = useState<GeneratedImageItem[]>(() =>
+    loadGallery().map((item) => ({
+      ...item,
+      imageUrl: item.imageUrl?.startsWith('blob:') ? '' : item.imageUrl,
+    }))
+  );
   const [lightbox, setLightbox] = useState<GeneratedImageItem | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const objectUrlsRef = useRef<Map<string, string>>(new Map());
+  const sourcePreviewRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (seedPrompt) {
@@ -62,23 +127,62 @@ export function ImageStudio({
     }
   }, [seedPrompt, onConsumeSeedPrompt]);
 
+  // Hydrate Blob Object URLs from IndexedDB on mount
   useEffect(() => {
-    saveGallery(gallery);
+    let cancelled = false;
+    const urlsMap = objectUrlsRef.current;
+
+    const hydrate = async () => {
+      const current = loadGallery();
+      const hydrated = await Promise.all(
+        current.map(async (item) => {
+          const blob = await getImageBlob(item.id);
+          if (blob) {
+            const url = URL.createObjectURL(blob);
+            urlsMap.set(item.id, url);
+            return {...item, imageUrl: url};
+          }
+          return item;
+        })
+      );
+      if (cancelled) {
+        for (const url of urlsMap.values()) URL.revokeObjectURL(url);
+        urlsMap.clear();
+        return;
+      }
+      setGallery(hydrated.filter((item) => Boolean(item.imageUrl)));
+    };
+    hydrate();
+
+    return () => {
+      cancelled = true;
+      for (const url of urlsMap.values()) {
+        URL.revokeObjectURL(url);
+      }
+      urlsMap.clear();
+      if (sourcePreviewRef.current?.startsWith('blob:')) {
+        URL.revokeObjectURL(sourcePreviewRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    // Store lightweight metadata in localStorage without bloated Base64 or stale blob URLs
+    const compact = gallery.slice(0, 10).map((item) => ({
+      ...item,
+      imageUrl: item.imageUrl.startsWith('blob:') ? '' : item.imageUrl,
+    }));
+    saveGallery(compact);
   }, [gallery]);
 
   const handleUpload = async (file: File) => {
     if (!file.type.startsWith('image/')) return;
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-    setSourceImage({
-      data: dataUrl.split(',')[1] || '',
-      mimeType: file.type,
-      previewUrl: dataUrl,
-    });
+    if (sourcePreviewRef.current?.startsWith('blob:')) {
+      URL.revokeObjectURL(sourcePreviewRef.current);
+    }
+    const resized = await resizeReferenceImage(file);
+    sourcePreviewRef.current = resized.previewUrl;
+    setSourceImage(resized);
   };
 
   const generate = async () => {
@@ -93,6 +197,7 @@ export function ImageStudio({
     try {
       const res = await fetch('/api/image/generate', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -107,7 +212,51 @@ export function ImageStudio({
             : undefined,
         }),
       });
-      const data = (await res.json()) as {
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && contentType.startsWith('image/')) {
+        const blob = await res.blob();
+        if (!blob.size) {
+          throw new Error('Sunucu boş görsel döndürdü.');
+        }
+        const id = crypto.randomUUID();
+        const objectUrl = URL.createObjectURL(blob);
+        objectUrlsRef.current.set(id, objectUrl);
+        saveImageBlob(id, blob).catch(() => {});
+
+        const headerModel = decodeHeaderValue(res.headers.get('X-Burak-Image-Model'));
+        const headerLabel = decodeHeaderValue(res.headers.get('X-Burak-Image-Model-Label'));
+        const headerRatio = decodeHeaderValue(res.headers.get('X-Burak-Aspect-Ratio'));
+        const headerSwitched = decodeHeaderValue(res.headers.get('X-Burak-Switched-From'));
+
+        onSpendCoins(COIN_COSTS.image);
+        const item: GeneratedImageItem = {
+          id,
+          prompt: prompt.trim(),
+          stylePreset: STYLES.find((s) => s.id === stylePreset)?.label || 'Doğal',
+          aspectRatio: headerRatio || aspectRatio,
+          model: headerLabel || headerModel || model,
+          switchedFrom: headerSwitched,
+          imageUrl: objectUrl,
+          createdAt: Date.now(),
+        };
+        setGallery((prev) => {
+          const next = [item, ...prev];
+          const trimmed = next.slice(0, 10);
+          for (const removed of next.slice(10)) {
+            const staleUrl = objectUrlsRef.current.get(removed.id);
+            if (staleUrl) {
+              URL.revokeObjectURL(staleUrl);
+              objectUrlsRef.current.delete(removed.id);
+            }
+            deleteImageBlob(removed.id).catch(() => {});
+          }
+          return trimmed;
+        });
+        return;
+      }
+
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         imageUrl?: string;
         error?: string;
@@ -147,6 +296,17 @@ export function ImageStudio({
     } finally {
       setLoading(false);
     }
+  };
+
+  const removeGalleryItem = (id: string) => {
+    const url = objectUrlsRef.current.get(id);
+    if (url) {
+      URL.revokeObjectURL(url);
+      objectUrlsRef.current.delete(id);
+    }
+    deleteImageBlob(id).catch(() => {});
+    setGallery((prev) => prev.filter((g) => g.id !== id));
+    if (lightbox?.id === id) setLightbox(null);
   };
 
   const downloadImg = (item: GeneratedImageItem) => {
@@ -191,7 +351,13 @@ export function ImageStudio({
                 {sourceImage && (
                   <button
                     type="button"
-                    onClick={() => setSourceImage(null)}
+                    onClick={() => {
+                      if (sourcePreviewRef.current?.startsWith('blob:')) {
+                        URL.revokeObjectURL(sourcePreviewRef.current);
+                      }
+                      sourcePreviewRef.current = null;
+                      setSourceImage(null);
+                    }}
                     className="text-[11.5px] font-medium text-rose-600 hover:text-rose-500"
                   >
                     Kaldır
@@ -377,9 +543,7 @@ export function ImageStudio({
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
-                              setGallery((prev) => prev.filter((g) => g.id !== item.id))
-                            }
+                            onClick={() => removeGalleryItem(item.id)}
                             className="rounded-md p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-600"
                             title="Sil"
                           >

@@ -28,9 +28,7 @@ export async function clearCachesAndReload() {
 
 function isChunkLoadError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /dynamically imported module|ChunkLoadError|Importing a module script failed|Failed to fetch/i.test(
-    msg
-  );
+  return /dynamically imported module|ChunkLoadError|Importing a module script failed/i.test(msg);
 }
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {

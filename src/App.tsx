@@ -12,10 +12,13 @@ import type {
 } from './types';
 import {DEFAULT_PROFILE, DEFAULT_SETTINGS, STARTING_COINS} from './types';
 import {
+  clearAuthSession,
+  loadAuthSession,
   loadCoins,
   loadConversations,
   loadProfile,
   loadSettings,
+  saveAuthSession,
   saveCoins,
   saveConversations,
   saveProfile,
@@ -171,9 +174,10 @@ export default function App() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
 
-  // Session auth token is kept strictly in React memory (never persisted to localStorage)
-  const [authToken, setAuthToken] = useState<string>('');
-  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [initialSession] = useState(() => loadAuthSession());
+  const [authToken, setAuthToken] = useState<string>(() => initialSession?.token ?? '');
+  const [authUser, setAuthUser] = useState<AuthUser | null>(() => initialSession?.user ?? null);
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [activeBan, setActiveBan] = useState<BanInfo | null>(null);
   const [needsFirstAdmin, setNeedsFirstAdmin] = useState(false);
   const [storageMode, setStorageMode] = useState<'d1' | 'memory'>('memory');
@@ -241,7 +245,7 @@ export default function App() {
 
   const fetchAuthStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/auth/status');
+      const res = await fetch('/api/auth/status', {credentials: 'include'});
       if (!res.ok) return;
       const data = (await res.json()) as {
         storageMode?: 'd1' | 'memory';
@@ -254,6 +258,7 @@ export default function App() {
       if (typeof data.needsFirstAdmin === 'boolean') setNeedsFirstAdmin(data.needsFirstAdmin);
       if (data.providers) setProviders(data.providers);
       if (data.banned && data.ban) {
+        clearAuthSession();
         setActiveBan(data.ban);
         setAuthToken('');
         setAuthUser(null);
@@ -286,6 +291,7 @@ export default function App() {
 
   const handleBanned = useCallback(
     (ban: BanInfo) => {
+      clearAuthSession();
       setLiveSphereOpen(false);
       setAuthToken('');
       setAuthUser(null);
@@ -296,6 +302,7 @@ export default function App() {
   );
 
   const handleUnauthorized = useCallback(() => {
+    clearAuthSession();
     setLiveSphereOpen(false);
     setAuthToken('');
     setAuthUser(null);
@@ -305,19 +312,19 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     const tokenToRevoke = authToken;
+    clearAuthSession();
     setAuthToken('');
     setAuthUser(null);
     setActiveSection('chat');
     setLiveSphereOpen(false);
-    if (tokenToRevoke) {
-      try {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          headers: {Authorization: `Bearer ${tokenToRevoke}`},
-        });
-      } catch {
-        // ignore
-      }
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: tokenToRevoke ? {Authorization: `Bearer ${tokenToRevoke}`} : undefined,
+      });
+    } catch {
+      // ignore
     }
     fetchAuthStatus();
   }, [authToken, fetchAuthStatus]);
@@ -351,9 +358,67 @@ export default function App() {
   }, [authToken, handleBanned, handleUnauthorized]);
 
   useEffect(() => {
-    fetchAuthStatus();
+    let cancelled = false;
+
+    const verifyExistingSession = async () => {
+      try {
+        const headers: Record<string, string> = {};
+        if (initialSession?.token) {
+          headers.Authorization = `Bearer ${initialSession.token}`;
+        }
+        const res = await fetch('/api/auth/me', {
+          credentials: 'include',
+          headers,
+        });
+        if (cancelled) return;
+
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          user?: AuthUser;
+          token?: string;
+          storageMode?: 'd1' | 'memory';
+          providers?: {gemini: boolean; groq: boolean; openai: boolean};
+          needsFirstAdmin?: boolean;
+          banned?: boolean;
+          ban?: BanInfo | null;
+        };
+
+        if (data.storageMode) setStorageMode(data.storageMode);
+        if (data.providers) setProviders(data.providers);
+        if (typeof data.needsFirstAdmin === 'boolean') setNeedsFirstAdmin(data.needsFirstAdmin);
+
+        if (res.ok) {
+          const resolvedToken = data.token || initialSession?.token || '';
+          if (data.user && resolvedToken) {
+            setAuthToken(resolvedToken);
+            setAuthUser(data.user);
+            setActiveBan(null);
+            saveAuthSession(resolvedToken, data.user);
+          }
+        } else if (res.status === 401) {
+          clearAuthSession();
+          setAuthToken('');
+          setAuthUser(null);
+        } else if (res.status === 403 && data.banned && data.ban) {
+          clearAuthSession();
+          setActiveBan(data.ban);
+          setAuthToken('');
+          setAuthUser(null);
+        }
+      } catch {
+        // Network error / offline: keep cached local session active
+      } finally {
+        if (!cancelled) setAuthChecking(false);
+      }
+    };
+
+    verifyExistingSession();
     fetchPoolStatus();
-  }, [fetchAuthStatus, fetchPoolStatus]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchPoolStatus, initialSession]);
 
   const activeConversation = conversations.find((c) => c.id === activeConversationId) ?? null;
 
@@ -461,26 +526,39 @@ export default function App() {
     return (
       <div className="relative h-[100dvh] w-full overflow-hidden bg-[#F8FAFD] text-slate-900">
         {showSplash && <SplashScreen onDone={() => setShowSplash(false)} />}
-        <AmbientBackdrop intensity={effectiveAmbient} paused={showSplash || typeof window !== 'undefined' && window.innerWidth < 768} />
-        <AuthScreen
-          needsFirstAdmin={needsFirstAdmin}
-          storageMode={storageMode}
-          onAuthenticated={(token, user) => {
-            setAuthToken(token);
-            setAuthUser(user);
-            setActiveBan(null);
-            setNeedsFirstAdmin(false);
-            fetchPoolStatus();
-            pushNotification(
-              `Hoş geldin, @${user.username}`,
-              user.role === 'admin'
-                ? 'Yönetici (admin) erişimin aktif.'
-                : 'burakai-rebuilded oturumun açıldı.',
-              'success'
-            );
-          }}
-          onBanned={handleBanned}
+        <AmbientBackdrop
+          intensity={effectiveAmbient}
+          paused={showSplash || (typeof window !== 'undefined' && window.innerWidth < 768)}
         />
+        {authChecking ? (
+          <div className="flex h-full items-center justify-center p-6">
+            <div className="inline-flex items-center gap-2.5 rounded-2xl border border-slate-900/[0.08] bg-white/85 px-4 py-2.5 text-[13px] font-medium text-slate-600 shadow-sm backdrop-blur-md">
+              <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
+              <span>Oturum doğrulanıyor...</span>
+            </div>
+          </div>
+        ) : (
+          <AuthScreen
+            needsFirstAdmin={needsFirstAdmin}
+            storageMode={storageMode}
+            onAuthenticated={(token, user) => {
+              saveAuthSession(token, user);
+              setAuthToken(token);
+              setAuthUser(user);
+              setActiveBan(null);
+              setNeedsFirstAdmin(false);
+              fetchPoolStatus();
+              pushNotification(
+                `Hoş geldin, @${user.username}`,
+                user.role === 'admin'
+                  ? 'Yönetici (admin) erişimin aktif.'
+                  : 'burakai-rebuilded oturumun açıldı.',
+                'success'
+              );
+            }}
+            onBanned={handleBanned}
+          />
+        )}
       </div>
     );
   }

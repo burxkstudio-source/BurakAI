@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  AuthUser,
   Conversation,
   GeneratedImageItem,
   SavedWebProject,
@@ -7,6 +8,8 @@ import type {
   UserProfile,
 } from '../types';
 import {DEFAULT_PROFILE, DEFAULT_SETTINGS, STARTING_COINS} from '../types';
+
+const AUTH_SESSION_KEY = 'burakai_v3_auth_session';
 
 const KEYS = {
   conversations: 'burakai_v2_conversations',
@@ -163,6 +166,33 @@ export function loadWebProjects(): SavedWebProject[] {
 
 export function saveWebProjects(items: SavedWebProject[]) {
   safeWrite(KEYS.webProjects, items.slice(0, 12));
+}
+
+export function loadAuthSession(): {token: string; user: AuthUser} | null {
+  const raw = safeRead<{token?: unknown; user?: unknown} | null>(AUTH_SESSION_KEY, null);
+  if (
+    raw &&
+    typeof raw.token === 'string' &&
+    raw.token.length > 0 &&
+    raw.user &&
+    typeof raw.user === 'object' &&
+    typeof (raw.user as AuthUser).id === 'string'
+  ) {
+    return {token: raw.token, user: raw.user as AuthUser};
+  }
+  return null;
+}
+
+export function saveAuthSession(token: string, user: AuthUser) {
+  safeWrite(AUTH_SESSION_KEY, {token, user, savedAt: Date.now()});
+}
+
+export function clearAuthSession() {
+  try {
+    localStorage.removeItem(AUTH_SESSION_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 export function clearAllLocalData() {

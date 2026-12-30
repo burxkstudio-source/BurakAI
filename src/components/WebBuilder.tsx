@@ -18,6 +18,7 @@ import {
 import type {AppSettings, BanInfo, PoolModelSnapshot, SavedWebProject} from '../types';
 import {COIN_COSTS} from '../types';
 import {loadWebProjects, saveWebProjects} from '../lib/storage';
+import {DEEP_MODEL_ORDER} from '../lib/modelModes';
 
 interface WebBuilderProps {
   seedPrompt?: string;
@@ -98,6 +99,7 @@ export function WebBuilder({
     try {
       const res = await fetch('/api/builder/generate', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -105,7 +107,9 @@ export function WebBuilder({
         body: JSON.stringify({
           prompt: text,
           currentHtml: currentHtml || undefined,
-          preferredOrder: settings.preferredModelOrder,
+          preferredOrder: settings.pinnedModelId
+            ? [settings.pinnedModelId, ...DEEP_MODEL_ORDER]
+            : DEEP_MODEL_ORDER,
         }),
       });
       const data = (await res.json()) as {

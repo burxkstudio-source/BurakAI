@@ -43,6 +43,7 @@ import {
 } from './server/d1.ts';
 import {
   authenticateToken,
+  buildSessionCookieHeader,
   checkActiveIpBan,
   checkActiveUserBan,
   extractBearerToken,
@@ -267,6 +268,7 @@ app.post('/api/auth/register', async (req, res) => {
       created_at: now,
     });
 
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, req));
     res.status(201).json({
       ok: true,
       token,
@@ -336,6 +338,7 @@ app.post('/api/auth/login', async (req, res) => {
       created_at: now,
     });
 
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, req));
     res.json({
       ok: true,
       token,
@@ -348,12 +351,41 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-  res.json({
-    ok: true,
-    user: sanitizePublicUser(req.auth!.user),
-    storageMode: getStorageMode(),
-  });
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    const ip = extractClientIp(req);
+    const token = extractBearerToken(req);
+    const result = await authenticateToken(token, ip);
+    const storageMode = getStorageMode();
+    const providers = getProviderStatuses();
+
+    if (!result.ok) {
+      let needsFirstAdmin = false;
+      if (result.status === 401 && !process.env.ADMIN_USERNAME?.trim()) {
+        needsFirstAdmin = (await countAdmins()) === 0;
+      }
+      res.status(result.status).json({
+        error: result.error,
+        banned: Boolean(result.ban),
+        ban: result.ban ?? null,
+        needsFirstAdmin,
+        storageMode,
+        providers,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      token,
+      user: sanitizePublicUser(result.auth.user),
+      storageMode,
+      providers,
+    });
+  } catch (err) {
+    console.error('[Auth] me failed:', err);
+    res.status(500).json({error: 'Oturum doğrulanamadı.'});
+  }
 });
 
 app.post('/api/auth/logout', async (req, res) => {
@@ -362,8 +394,10 @@ app.post('/api/auth/logout', async (req, res) => {
     if (token) {
       await deleteSession(hashSessionToken(token));
     }
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(null, req));
     res.json({ok: true});
   } catch {
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(null, req));
     res.json({ok: true});
   }
 });
@@ -634,8 +668,8 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
     }).catch((e) => console.warn('[D1] user message log failed:', e));
   }
 
-  // Build Gemini multi-turn input array
-  const recentMessages = messages.slice(-16);
+  // Build Gemini multi-turn input array (capped to last 6 turns to preserve Gemini TPM quota)
+  const recentMessages = messages.slice(-6);
   const geminiInputSteps = recentMessages.map((msg, idx) => {
     const contentBlocks: Array<Record<string, unknown>> = [];
     const includeBinary = idx >= recentMessages.length - 4;
@@ -677,8 +711,10 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
   };
 
   let clientClosed = false;
+  const reqAbort = new AbortController();
   req.on('close', () => {
     clientClosed = true;
+    reqAbort.abort();
   });
 
   const candidates = getOrderedCandidates(preferredOrder, pinnedModelId, autoFailover, {
@@ -800,6 +836,7 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
           systemInstruction: effectiveSystem,
           messages,
           includeVision: candidate.supportsVision,
+          signal: reqAbort.signal,
         });
 
         for await (const chunk of stream) {
@@ -1007,16 +1044,59 @@ function ratioToDimensions(ratio: string): {width: number; height: number} {
   }
 }
 
+function sendBinaryImage(
+  res: Response,
+  buffer: Buffer,
+  mimeType: string,
+  meta: {model: string; modelLabel: string; aspectRatio: string; switchedFrom?: string}
+) {
+  res.status(200);
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Burak-Image-Model', meta.model);
+  res.setHeader('X-Burak-Image-Model-Label', encodeURIComponent(meta.modelLabel));
+  res.setHeader('X-Burak-Aspect-Ratio', meta.aspectRatio);
+  if (meta.switchedFrom) {
+    res.setHeader('X-Burak-Switched-From', encodeURIComponent(meta.switchedFrom));
+  }
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'X-Burak-Image-Model, X-Burak-Image-Model-Label, X-Burak-Aspect-Ratio, X-Burak-Switched-From'
+  );
+  res.send(buffer);
+}
+
+function cleanBase64Data(raw: string): string {
+  const idx = raw.indexOf('base64,');
+  return (idx >= 0 ? raw.slice(idx + 7) : raw).replace(/\s+/g, '');
+}
+
 async function generateViaWorkersAiRest(
   finalPrompt: string,
   accountId: string,
-  apiToken: string
-): Promise<{imageBase64: string; mimeType: string}> {
+  apiToken: string,
+  img2imgBase64?: string
+): Promise<{buffer: Buffer; mimeType: string}> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30000);
   try {
+    const modelSlug = img2imgBase64
+      ? '@cf/runwayml/stable-diffusion-v1-5-img2img'
+      : '@cf/black-forest-labs/flux-1-schnell';
+    const payload = img2imgBase64
+      ? {
+          prompt: finalPrompt,
+          image: Array.from(Buffer.from(cleanBase64Data(img2imgBase64), 'base64')),
+          strength: 0.65,
+          num_steps: 20,
+        }
+      : {
+          prompt: finalPrompt,
+          steps: 4,
+        };
+
     const cfRes = await fetch(
-      `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${modelSlug}`,
       {
         method: 'POST',
         headers: {
@@ -1024,10 +1104,7 @@ async function generateViaWorkersAiRest(
           'Content-Type': 'application/json',
         },
         signal: controller.signal,
-        body: JSON.stringify({
-          prompt: finalPrompt,
-          steps: 4,
-        }),
+        body: JSON.stringify(payload),
       }
     );
 
@@ -1049,13 +1126,13 @@ async function generateViaWorkersAiRest(
         const msg = data.errors?.[0]?.message || 'Boş görsel yanıtı';
         throw new Error(`Workers AI: ${msg}`);
       }
-      return {imageBase64: b64, mimeType: 'image/jpeg'};
+      return {buffer: Buffer.from(b64, 'base64'), mimeType: 'image/jpeg'};
     }
 
     const arrBuf = await cfRes.arrayBuffer();
     if (!arrBuf.byteLength) throw new Error('Workers AI boş görsel döndürdü');
     return {
-      imageBase64: Buffer.from(arrBuf).toString('base64'),
+      buffer: Buffer.from(arrBuf),
       mimeType: contentType.startsWith('image/') ? contentType.split(';')[0] : 'image/png',
     };
   } finally {
@@ -1066,7 +1143,7 @@ async function generateViaWorkersAiRest(
 async function generateViaPollinations(
   finalPrompt: string,
   ratio: string
-): Promise<{imageBase64: string; mimeType: string}> {
+): Promise<{buffer: Buffer; mimeType: string}> {
   const {width, height} = ratioToDimensions(ratio);
   const seed = Math.floor(Math.random() * 1_000_000_000);
   const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(
@@ -1091,7 +1168,7 @@ async function generateViaPollinations(
     const arrBuf = await pRes.arrayBuffer();
     if (!arrBuf.byteLength) throw new Error('Pollinations.ai boş görsel döndürdü');
     return {
-      imageBase64: Buffer.from(arrBuf).toString('base64'),
+      buffer: Buffer.from(arrBuf),
       mimeType: contentType,
     };
   } finally {
@@ -1128,63 +1205,108 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
   const wantsGemini =
     model === 'gemini-3.1-flash-lite-image' || model === 'gemini-nano-banana-3';
   const hasSourceImage = Boolean(sourceImage?.data && sourceImage?.mimeType);
+  const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+  let geminiFailReason: string | undefined;
 
-  // Reference image editing requires Gemini image model
   if (hasSourceImage || wantsGemini) {
-    if (!process.env.GEMINI_API_KEY?.trim()) {
-      res.status(400).json({
-        error: hasSourceImage
-          ? 'Kaynak görsel düzenleme için sunucuda GEMINI_API_KEY tanımlı olmalı. Sıfırdan görsel üretmek için kaynak görseli kaldırıp FLUX.1 Schnell / Pollinations.ai kullanabilirsin.'
-          : 'Gemini Görsel modeli için sunucuda GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.',
-      });
-      return;
-    }
-    const safeGeminiModel =
-      model === 'gemini-nano-banana-3' ? 'gemini-nano-banana-3' : 'gemini-3.1-flash-lite-image';
-    const inputPayload = hasSourceImage
-      ? [
-          {type: 'image' as const, data: sourceImage!.data, mime_type: sourceImage!.mimeType},
-          {type: 'text' as const, text: finalPrompt},
-        ]
-      : finalPrompt;
-    try {
-      const interaction = await getAi().interactions.create({
-        model: safeGeminiModel,
-        input: inputPayload,
-        response_format: {type: 'image', aspect_ratio: safeRatio as '1:1'},
-        store: false,
-      });
-      const img = interaction.output_image;
-      if (!img?.data) {
-        res.status(502).json({error: 'Görsel çıktısı alınamadı. Farklı bir istemle dene.'});
-        return;
-      }
-      const mimeType = img.mime_type || 'image/png';
-      res.json({
-        ok: true,
-        imageUrl: `data:${mimeType};base64,${img.data}`,
-        mimeType,
-        model: safeGeminiModel,
-        modelLabel: safeGeminiModel === 'gemini-nano-banana-3' ? 'Nano Banana 3 · Gemini' : 'Flash Lite · Gemini',
-        aspectRatio: safeRatio,
-      });
-      return;
-    } catch (err) {
-      const info = classifyError(err);
-      if (hasSourceImage || wantsGemini) {
-        res.status(info.status === 429 ? 429 : 502).json({
-          error: info.isRateLimit
-            ? 'Görsel modelleri için faturalandırmalı Gemini API anahtarı gerekiyor.'
-            : `Görsel üretilemedi: ${info.message.slice(0, 180)}`,
+    if (process.env.GEMINI_API_KEY?.trim()) {
+      const safeGeminiModel =
+        model === 'gemini-nano-banana-3' ? 'gemini-nano-banana-3' : 'gemini-3.1-flash-lite-image';
+      const inputPayload = hasSourceImage
+        ? [
+            {
+              type: 'image' as const,
+              data: cleanBase64Data(sourceImage!.data),
+              mime_type: sourceImage!.mimeType,
+            },
+            {type: 'text' as const, text: finalPrompt},
+          ]
+        : finalPrompt;
+      try {
+        const interaction = await getAi().interactions.create({
+          model: safeGeminiModel,
+          input: inputPayload,
+          response_format: {type: 'image', aspect_ratio: safeRatio as '1:1'},
+          store: false,
+        });
+        const img = interaction.output_image;
+        if (!img?.data) {
+          throw new Error('Görsel çıktısı alınamadı.');
+        }
+        const mimeType = img.mime_type || 'image/png';
+        sendBinaryImage(res, Buffer.from(img.data, 'base64'), mimeType, {
+          model: safeGeminiModel,
+          modelLabel:
+            safeGeminiModel === 'gemini-nano-banana-3'
+              ? 'Nano Banana 3 · Gemini'
+              : 'Flash Lite · Gemini',
+          aspectRatio: safeRatio,
         });
         return;
+      } catch (err) {
+        const info = classifyError(err);
+        geminiFailReason =
+          info.isRateLimit || info.isAuthError
+            ? 'Gemini (ücretli/Pro kota)'
+            : 'Gemini Görsel';
+        if (wantsGemini && !hasSourceImage) {
+          res.status(info.status === 429 || info.status === 403 ? info.status : 502).json({
+            error:
+              info.isRateLimit || info.isAuthError
+                ? 'Gemini görsel modelleri yalnızca ücretli/Pro API anahtarında çalışır. Otomatik (FLUX.1 Schnell → Pollinations) motorunu seçebilirsin.'
+                : `Görsel üretilemedi: ${info.message.slice(0, 180)}`,
+          });
+          return;
+        }
       }
+    } else if (wantsGemini && !hasSourceImage) {
+      res.status(400).json({
+        error:
+          'Gemini Görsel modeli için ücretli/Pro GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.',
+      });
+      return;
+    } else {
+      geminiFailReason = 'Gemini anahtarı yok';
+    }
+
+    // Reference image fallback to Cloudflare Workers AI img2img
+    if (hasSourceImage) {
+      if (cfAccountId && cfApiToken) {
+        try {
+          const result = await generateViaWorkersAiRest(
+            finalPrompt,
+            cfAccountId,
+            cfApiToken,
+            sourceImage!.data
+          );
+          sendBinaryImage(res, result.buffer, result.mimeType, {
+            model: 'stable-diffusion-v1-5-img2img',
+            modelLabel: 'SD v1.5 Img2Img · Cloudflare',
+            aspectRatio: safeRatio,
+            switchedFrom: geminiFailReason,
+          });
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isAccessDenied = msg.includes('403') || msg.toLowerCase().includes('not allowed');
+          res.status(isAccessDenied ? 403 : 502).json({
+            error: isAccessDenied
+              ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
+              : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
+          });
+          return;
+        }
+      }
+      res.status(429).json({
+        error:
+          'Referans görsel düzenleme ücretsiz Gemini anahtarında kapalıdır; ücretli/Pro GEMINI_API_KEY veya Cloudflare Workers AI (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN) gerekiyor.',
+      });
+      return;
     }
   }
 
-  // Primary: Cloudflare Workers AI (flux-1-schnell) -> Fallback: Pollinations.ai
-  const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
-  const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+  // Primary: Cloudflare Workers AI (flux-1-schnell) -> Fallback: Pollinations.ai (Binary Stream)
   let switchedFrom: string | undefined;
   let lastError: unknown = null;
 
@@ -1192,10 +1314,7 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
     if (cfAccountId && cfApiToken) {
       try {
         const result = await generateViaWorkersAiRest(finalPrompt, cfAccountId, cfApiToken);
-        res.json({
-          ok: true,
-          imageUrl: `data:${result.mimeType};base64,${result.imageBase64}`,
-          mimeType: result.mimeType,
+        sendBinaryImage(res, result.buffer, result.mimeType, {
           model: 'flux-1-schnell',
           modelLabel: 'FLUX.1 Schnell · Cloudflare',
           aspectRatio: safeRatio,
@@ -1213,10 +1332,7 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
 
   try {
     const result = await generateViaPollinations(finalPrompt, safeRatio);
-    res.json({
-      ok: true,
-      imageUrl: `data:${result.mimeType};base64,${result.imageBase64}`,
-      mimeType: result.mimeType,
+    sendBinaryImage(res, result.buffer, result.mimeType, {
       model: 'pollinations',
       modelLabel: 'Pollinations.ai',
       aspectRatio: safeRatio,
@@ -1230,6 +1346,82 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
     });
   }
 });
+
+// Canlı Küre Hızlı Ses (Groq Whisper whisper-large-v3-turbo STT)
+app.post(
+  '/api/voice/transcribe',
+  requireAuth,
+  express.raw({type: ['audio/*', 'application/octet-stream'], limit: '10mb'}),
+  async (req: AuthedRequest, res) => {
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+    if (!groqKey) {
+      res.status(503).json({
+        error: 'Groq Whisper için GROQ_API_KEY tanımlı değil.',
+      });
+      return;
+    }
+
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (rawBody.byteLength < 64) {
+      res.status(400).json({error: 'Ses kaydı çok kısa veya boş.'});
+      return;
+    }
+
+    const headerMime = String(
+      req.headers['x-audio-mime'] || req.headers['content-type'] || 'audio/webm'
+    )
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const safeMime = headerMime.startsWith('audio/') ? headerMime : 'audio/webm';
+    const ext = safeMime.includes('mp4') || safeMime.includes('m4a')
+      ? 'm4a'
+      : safeMime.includes('ogg')
+        ? 'ogg'
+        : safeMime.includes('wav')
+          ? 'wav'
+          : safeMime.includes('mpeg') || safeMime.includes('mp3')
+            ? 'mp3'
+            : 'webm';
+
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([new Uint8Array(rawBody)], {type: safeMime}), `speech.${ext}`);
+      form.append('model', 'whisper-large-v3-turbo');
+      form.append('language', 'tr');
+      form.append('response_format', 'json');
+
+      const gRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${groqKey}`,
+        },
+        signal: AbortSignal.timeout(12000),
+        body: form,
+      });
+
+      if (!gRes.ok) {
+        const errText = await gRes.text().catch(() => '');
+        res.status(502).json({
+          error: `Groq Whisper hatası (${gRes.status}): ${errText.slice(0, 140)}`,
+        });
+        return;
+      }
+
+      const data = (await gRes.json()) as {text?: string};
+      res.json({
+        ok: true,
+        text: (data.text || '').trim(),
+        model: 'whisper-large-v3-turbo',
+        provider: 'groq',
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: `Ses çözümlenemedi: ${err instanceof Error ? err.message.slice(0, 140) : String(err)}`,
+      });
+    }
+  }
+);
 
 // Explicit JSON 405 & 404 guards so /api/* never returns HTML fallback
 app.all('/api/auth/register', (req, res) => {
@@ -1268,6 +1460,10 @@ app.all('/api/image/generate', (req, res) => {
   res.setHeader('Allow', 'POST, OPTIONS');
   res.status(405).json({error: `/api/image/generate yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
 });
+app.all('/api/voice/transcribe', (req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS');
+  res.status(405).json({error: `/api/voice/transcribe yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
+});
 app.all('/api/*', (req, res) => {
   res.status(404).json({error: `API uç noktası bulunamadı: ${req.method} ${req.path}`});
 });
@@ -1287,7 +1483,9 @@ server.on('upgrade', (request, socket, head) => {
 
 wss.on('connection', async (clientWs, request) => {
   const reqUrl = new URL(request.url || '/live', `http://${request.headers.host || 'localhost'}`);
-  const token = reqUrl.searchParams.get('token');
+  const token =
+    reqUrl.searchParams.get('token') ||
+    extractBearerToken({headers: request.headers as Record<string, string | string[] | undefined>});
   const forwarded = request.headers['x-forwarded-for'];
   const cfIp = request.headers['cf-connecting-ip'];
   const ip =
@@ -1415,7 +1613,7 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true' ? {server} : false,
+        hmr: false,
       },
       appType: 'spa',
     });

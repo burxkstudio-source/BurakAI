@@ -245,6 +245,7 @@ interface PoolStats {
 
 const statsMap = new Map<string, PoolStats>();
 let schemaReady = false;
+let schemaPromise: Promise<void> | null = null;
 
 function ensureStats(modelId: string): PoolStats {
   let s = statsMap.get(modelId);
@@ -386,52 +387,86 @@ async function d1Query<T = Record<string, unknown>>(
 
 async function ensureSchema(env: PagesEnv): Promise<void> {
   if (schemaReady) return;
-  const statements = [
-    `CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      username TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'user',
-      created_at INTEGER NOT NULL,
-      last_login_at INTEGER,
-      last_ip TEXT,
-      is_banned INTEGER NOT NULL DEFAULT 0,
-      ban_until INTEGER,
-      ban_reason TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS ip_bans (
-      ip TEXT PRIMARY KEY,
-      username TEXT,
-      ban_until INTEGER,
-      ban_reason TEXT,
-      created_at INTEGER NOT NULL,
-      created_by TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS messages (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      username TEXT NOT NULL,
-      role TEXT NOT NULL,
-      content TEXT NOT NULL,
-      model_id TEXT,
-      provider TEXT,
-      ip TEXT,
-      created_at INTEGER NOT NULL
-    )`,
-    `CREATE TABLE IF NOT EXISTS sessions (
-      token_hash TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      username TEXT NOT NULL,
-      ip TEXT,
-      expires_at INTEGER NOT NULL,
-      created_at INTEGER NOT NULL
-    )`,
-  ];
+  if (schemaPromise) return schemaPromise;
 
-  for (const sql of statements) {
-    await d1Query(env, sql);
-  }
-  schemaReady = true;
+  schemaPromise = (async () => {
+    try {
+      const existing = await d1Query<{name: string}>(
+        env,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('users','ip_bans','messages','sessions')"
+      );
+      if (existing.length >= 4) {
+        schemaReady = true;
+        return;
+      }
+
+      const existingSet = new Set(existing.map((r) => r.name));
+      const statements: Array<[string, string]> = [
+        [
+          'users',
+          `CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'user',
+            created_at INTEGER NOT NULL,
+            last_login_at INTEGER,
+            last_ip TEXT,
+            is_banned INTEGER NOT NULL DEFAULT 0,
+            ban_until INTEGER,
+            ban_reason TEXT
+          )`,
+        ],
+        [
+          'ip_bans',
+          `CREATE TABLE IF NOT EXISTS ip_bans (
+            ip TEXT PRIMARY KEY,
+            username TEXT,
+            ban_until INTEGER,
+            ban_reason TEXT,
+            created_at INTEGER NOT NULL,
+            created_by TEXT
+          )`,
+        ],
+        [
+          'messages',
+          `CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            model_id TEXT,
+            provider TEXT,
+            ip TEXT,
+            created_at INTEGER NOT NULL
+          )`,
+        ],
+        [
+          'sessions',
+          `CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            ip TEXT,
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+          )`,
+        ],
+      ];
+
+      for (const [name, sql] of statements) {
+        if (!existingSet.has(name)) {
+          await d1Query(env, sql);
+        }
+      }
+      schemaReady = true;
+    } finally {
+      schemaPromise = null;
+    }
+  })();
+
+  return schemaPromise;
 }
 
 // =========================================================================
@@ -567,13 +602,50 @@ function extractClientIp(request: Request): string {
   return 'unknown';
 }
 
+const SESSION_COOKIE_NAME = 'burakai_session';
+
+function parseCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const raw of cookieHeader.split(';')) {
+    const idx = raw.indexOf('=');
+    if (idx <= 0) continue;
+    const key = raw.slice(0, idx).trim();
+    if (key === name) {
+      const val = raw.slice(idx + 1).trim();
+      try {
+        return val ? decodeURIComponent(val) : null;
+      } catch {
+        return val || null;
+      }
+    }
+  }
+  return null;
+}
+
+function buildSessionCookieHeader(token: string | null, request: Request): string {
+  let isHttps = false;
+  try {
+    isHttps = new URL(request.url).protocol === 'https:';
+  } catch {
+    isHttps = false;
+  }
+  const proto = (request.headers.get('x-forwarded-proto') || '').toLowerCase();
+  if (proto.includes('https')) isHttps = true;
+  const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
+  if (!token) {
+    return `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; ${sameSite}`;
+  }
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; ${sameSite}`;
+}
+
 function extractBearerToken(request: Request): string | null {
   const auth = request.headers.get('authorization');
   if (auth && auth.toLowerCase().startsWith('bearer ')) {
     const token = auth.slice(7).trim();
-    return token || null;
+    if (token) return token;
   }
-  return null;
+  return parseCookieValue(request.headers.get('cookie'), SESSION_COOKIE_NAME);
 }
 
 function sanitizePublicUser(user: DbUser) {
@@ -637,7 +709,25 @@ async function authenticateRequest(request: Request, env: PagesEnv): Promise<
   | {ok: false; status: number; error: string; ban?: ActiveBanInfo}
 > {
   const ip = extractClientIp(request);
-  const ipBan = await checkActiveIpBan(env, ip);
+  const token = extractBearerToken(request);
+  if (!token) {
+    const ipBan = await checkActiveIpBan(env, ip);
+    if (ipBan) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'IP adresiniz geçici veya kalıcı olarak engellendi.',
+        ban: ipBan,
+      };
+    }
+    return {ok: false, status: 401, error: 'Oturum açmanız gerekiyor.'};
+  }
+
+  const tokenHash = await hashSessionToken(token);
+  const [ipBan, sessions] = await Promise.all([
+    checkActiveIpBan(env, ip),
+    d1Query<DbSession>(env, 'SELECT * FROM sessions WHERE token_hash = ? LIMIT 1', [tokenHash]),
+  ]);
   if (ipBan) {
     return {
       ok: false,
@@ -647,17 +737,6 @@ async function authenticateRequest(request: Request, env: PagesEnv): Promise<
     };
   }
 
-  const token = extractBearerToken(request);
-  if (!token) {
-    return {ok: false, status: 401, error: 'Oturum açmanız gerekiyor.'};
-  }
-
-  const tokenHash = await hashSessionToken(token);
-  const sessions = await d1Query<DbSession>(
-    env,
-    'SELECT * FROM sessions WHERE token_hash = ? LIMIT 1',
-    [tokenHash]
-  );
   const session = sessions[0];
   if (!session || session.expires_at <= Date.now()) {
     return {ok: false, status: 401, error: 'Oturum süresi doldu. Lütfen tekrar giriş yapın.'};
@@ -852,19 +931,31 @@ async function* streamOpenAiCompat(params: {
       : 'https://api.openai.com/v1/chat/completions';
   if (!key) throw new Error(`401 ${params.provider.toUpperCase()}_API_KEY tanımlı değil.`);
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${key}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: params.model,
-      messages: buildOpenAiMessages(params.systemInstruction, params.messages, params.includeVision),
-      stream: true,
-      temperature: 0.7,
-    }),
-  });
+  const timeoutMs = params.provider === 'groq' ? 8000 : 15000;
+  const controller = new AbortController();
+  const connectTimer = setTimeout(() => {
+    controller.abort(new Error(`408 ${params.provider.toUpperCase()} zaman aşımı (${timeoutMs}ms)`));
+  }, timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${key}`,
+        'Content-Type': 'application/json',
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: params.model,
+        messages: buildOpenAiMessages(params.systemInstruction, params.messages, params.includeVision),
+        stream: true,
+        temperature: 0.7,
+      }),
+    });
+  } finally {
+    clearTimeout(connectTimer);
+  }
 
   if (!res.ok || !res.body) {
     const bodyText = await res.text().catch(() => '');
@@ -908,7 +999,7 @@ async function* streamGeminiInteractions(params: {
   const key = params.env.GEMINI_API_KEY?.trim();
   if (!key) throw new Error('401 GEMINI_API_KEY tanımlı değil.');
 
-  const recent = params.messages.slice(-16);
+  const recent = params.messages.slice(-6);
   const inputSteps = recent.map((msg, idx) => {
     const blocks: Array<Record<string, unknown>> = [];
     if (msg.role === 'user' && Array.isArray(msg.attachments) && idx >= recent.length - 4) {
@@ -1030,9 +1121,11 @@ async function generateOpenAiCompatText(params: {
       : 'https://api.openai.com/v1/chat/completions';
   if (!key) throw new Error(`401 ${params.provider.toUpperCase()}_API_KEY tanımlı değil.`);
 
+  const timeoutMs = params.provider === 'groq' ? 16000 : 25000;
   const res = await fetch(url, {
     method: 'POST',
     headers: {Authorization: `Bearer ${key}`, 'Content-Type': 'application/json'},
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
       model: params.model,
       messages: [
@@ -1149,7 +1242,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     pathname === '/api/chat/stream' ||
     pathname === '/api/chat' ||
     pathname === '/api/builder/generate' ||
-    pathname === '/api/image/generate'
+    pathname === '/api/image/generate' ||
+    pathname === '/api/voice/transcribe'
   ) {
     if (d1Source === 'missing') {
       return jsonResponse(
@@ -1252,7 +1346,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       return jsonResponse(
         {ok: true, token, user: sanitizePublicUser(newUser), storageMode: 'd1', d1Source},
-        201
+        201,
+        {'Set-Cookie': buildSessionCookieHeader(token, request)}
       );
     }
 
@@ -1308,13 +1403,17 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         [await hashSessionToken(token), user.id, user.username, ip, now + SESSION_TTL_MS, now]
       );
 
-      return jsonResponse({
-        ok: true,
-        token,
-        user: sanitizePublicUser(user),
-        storageMode: 'd1',
-        d1Source,
-      });
+      return jsonResponse(
+        {
+          ok: true,
+          token,
+          user: sanitizePublicUser(user),
+          storageMode: 'd1',
+          d1Source,
+        },
+        200,
+        {'Set-Cookie': buildSessionCookieHeader(token, request)}
+      );
     }
 
     // GET /api/auth/me
@@ -1322,16 +1421,34 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (method !== 'GET') return methodNotAllowed(pathname, 'GET, OPTIONS', method);
       const auth = await authenticateRequest(request, env);
       if (!auth.ok) {
+        let needsFirstAdmin = false;
+        if (auth.status === 401 && !env.ADMIN_USERNAME?.trim()) {
+          const adminRows = await d1Query<{cnt: number}>(
+            env,
+            "SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'"
+          );
+          needsFirstAdmin = Number(adminRows[0]?.cnt ?? 0) === 0;
+        }
         return jsonResponse(
-          {error: auth.error, banned: Boolean(auth.ban), ban: auth.ban},
+          {
+            error: auth.error,
+            banned: Boolean(auth.ban),
+            ban: auth.ban ?? null,
+            needsFirstAdmin,
+            storageMode: 'd1',
+            d1Source,
+            providers,
+          },
           auth.status
         );
       }
       return jsonResponse({
         ok: true,
+        token: extractBearerToken(request),
         user: sanitizePublicUser(auth.user),
         storageMode: 'd1',
         d1Source,
+        providers,
       });
     }
 
@@ -1344,7 +1461,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           await hashSessionToken(token),
         ]);
       }
-      return jsonResponse({ok: true});
+      return jsonResponse({ok: true}, 200, {'Set-Cookie': buildSessionCookieHeader(null, request)});
     }
 
     // GET /api/admin/overview
@@ -1890,7 +2007,7 @@ Kurallar:
       return jsonResponse({error: formatFriendlyError(lastError), pool: getPoolSnapshot(env)}, 502);
     }
 
-    // POST /api/image/generate — Cloudflare Workers AI (flux-1-schnell) primary, Pollinations.ai fallback
+    // POST /api/image/generate — Binary stream responses (CF 128 MB RAM safe) + img2img fallback
     if (pathname === '/api/image/generate') {
       if (method !== 'POST') return methodNotAllowed(pathname, 'POST, OPTIONS', method);
       const auth = await authenticateRequest(request, env);
@@ -1908,14 +2025,39 @@ Kurallar:
         return jsonResponse({error: 'Lütfen oluşturulacak görseli tarif et.'}, 400);
       }
 
-      const bytesToBase64 = (buf: ArrayBuffer): string => {
+      const cleanBase64 = (raw: string): string => {
+        const idx = raw.indexOf('base64,');
+        return (idx >= 0 ? raw.slice(idx + 7) : raw).replace(/\s+/g, '');
+      };
+
+      const base64ToBytes = (b64: string): Uint8Array<ArrayBuffer> => {
+        const binary = atob(cleanBase64(b64));
+        const buf = new ArrayBuffer(binary.length);
         const bytes = new Uint8Array(buf);
-        let binary = '';
-        const chunk = 0x8000;
-        for (let i = 0; i < bytes.length; i += chunk) {
-          binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
         }
-        return btoa(binary);
+        return bytes;
+      };
+
+      const binaryImageResponse = (
+        payload: BodyInit | Uint8Array,
+        mimeType: string,
+        meta: {model: string; modelLabel: string; aspectRatio: string; switchedFrom?: string}
+      ): Response => {
+        const extra: Record<string, string> = {
+          'Content-Type': mimeType,
+          'X-Content-Type-Options': 'nosniff',
+          'X-Burak-Image-Model': meta.model,
+          'X-Burak-Image-Model-Label': encodeURIComponent(meta.modelLabel),
+          'X-Burak-Aspect-Ratio': meta.aspectRatio,
+          'Access-Control-Expose-Headers':
+            'X-Burak-Image-Model, X-Burak-Image-Model-Label, X-Burak-Aspect-Ratio, X-Burak-Switched-From',
+        };
+        if (meta.switchedFrom) {
+          extra['X-Burak-Switched-From'] = encodeURIComponent(meta.switchedFrom);
+        }
+        return new Response(payload as BodyInit, {status: 200, headers: baseHeaders(extra)});
       };
 
       const ratioToDims = (ratio: string): {width: number; height: number} => {
@@ -1941,69 +2083,209 @@ Kurallar:
         requestedModel === 'gemini-3.1-flash-lite-image' ||
         requestedModel === 'gemini-nano-banana-3';
       const hasSourceImage = Boolean(body.sourceImage?.data && body.sourceImage?.mimeType);
+      let geminiFailReason: string | undefined;
 
       if (hasSourceImage || wantsGemini) {
         const key = env.GEMINI_API_KEY?.trim();
-        if (!key) {
+        if (key) {
+          const safeGeminiModel =
+            requestedModel === 'gemini-nano-banana-3'
+              ? 'gemini-nano-banana-3'
+              : 'gemini-3.1-flash-lite-image';
+          const input = hasSourceImage
+            ? [
+                {
+                  type: 'image',
+                  data: cleanBase64(body.sourceImage!.data),
+                  mime_type: body.sourceImage!.mimeType,
+                },
+                {type: 'text', text: finalPrompt},
+              ]
+            : finalPrompt;
+
+          try {
+            const gRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': key,
+                'User-Agent': 'aistudio-build',
+              },
+              body: JSON.stringify({
+                model: safeGeminiModel,
+                input,
+                response_format: {type: 'image', aspect_ratio: safeRatio},
+                store: false,
+              }),
+            });
+            if (!gRes.ok) {
+              const text = await gRes.text().catch(() => '');
+              const info = classifyError(`${gRes.status} ${text}`);
+              geminiFailReason =
+                info.isRateLimit || info.isAuthError
+                  ? 'Gemini (ücretli/Pro kota)'
+                  : 'Gemini Görsel';
+              if (wantsGemini && !hasSourceImage) {
+                return jsonResponse(
+                  {
+                    error:
+                      info.isRateLimit || info.isAuthError
+                        ? 'Gemini görsel modelleri yalnızca ücretli/Pro API anahtarında çalışır. Otomatik (FLUX.1 Schnell → Pollinations) motorunu seçebilirsin.'
+                        : `Görsel üretilemedi: ${text.slice(0, 180)}`,
+                  },
+                  info.status === 429 || info.status === 403 ? info.status : 502
+                );
+              }
+            } else {
+              const data = (await gRes.json()) as {
+                output_image?: {data?: string; mime_type?: string};
+              };
+              if (!data.output_image?.data) {
+                geminiFailReason = 'Gemini boş çıktı';
+              } else {
+                const mimeType = data.output_image.mime_type || 'image/png';
+                return binaryImageResponse(
+                  base64ToBytes(data.output_image.data),
+                  mimeType,
+                  {
+                    model: safeGeminiModel,
+                    modelLabel:
+                      safeGeminiModel === 'gemini-nano-banana-3'
+                        ? 'Nano Banana 3 · Gemini'
+                        : 'Flash Lite · Gemini',
+                    aspectRatio: safeRatio,
+                  }
+                );
+              }
+            }
+          } catch {
+            geminiFailReason = 'Gemini Görsel hatası';
+          }
+        } else if (wantsGemini && !hasSourceImage) {
           return jsonResponse(
             {
-              error: hasSourceImage
-                ? 'Kaynak görsel düzenleme için GEMINI_API_KEY gerekli. Sıfırdan görsel üretmek için kaynak görseli kaldırıp FLUX.1 Schnell / Pollinations.ai kullanabilirsin.'
-                : 'Gemini Görsel modeli için GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.',
+              error:
+                'Gemini Görsel modeli için ücretli/Pro GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.',
             },
             400
           );
+        } else {
+          geminiFailReason = 'Gemini anahtarı yok';
         }
-        const safeGeminiModel =
-          requestedModel === 'gemini-nano-banana-3'
-            ? 'gemini-nano-banana-3'
-            : 'gemini-3.1-flash-lite-image';
-        const input = hasSourceImage
-          ? [
-              {type: 'image', data: body.sourceImage!.data, mime_type: body.sourceImage!.mimeType},
-              {type: 'text', text: finalPrompt},
-            ]
-          : finalPrompt;
 
-        const gRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': key,
-            'User-Agent': 'aistudio-build',
-          },
-          body: JSON.stringify({
-            model: safeGeminiModel,
-            input,
-            response_format: {type: 'image', aspect_ratio: safeRatio},
-            store: false,
-          }),
-        });
-        if (!gRes.ok) {
-          const text = await gRes.text().catch(() => '');
-          const info = classifyError(`${gRes.status} ${text}`);
+        // Reference image fallback to Cloudflare Workers AI @cf/runwayml/stable-diffusion-v1-5-img2img
+        if (hasSourceImage) {
+          const imgBytes = Array.from(base64ToBytes(body.sourceImage!.data));
+          const img2imgPayload = {
+            prompt: finalPrompt,
+            image: imgBytes,
+            strength: 0.65,
+            num_steps: 20,
+          };
+
+          if (env.AI && typeof env.AI.run === 'function') {
+            try {
+              const output = await env.AI.run(
+                '@cf/runwayml/stable-diffusion-v1-5-img2img',
+                img2imgPayload
+              );
+              if (output instanceof ReadableStream || output instanceof ArrayBuffer || output instanceof Uint8Array) {
+                return binaryImageResponse(output as BodyInit, 'image/png', {
+                  model: 'stable-diffusion-v1-5-img2img',
+                  modelLabel: 'SD v1.5 Img2Img · Cloudflare',
+                  aspectRatio: safeRatio,
+                  switchedFrom: geminiFailReason,
+                });
+              }
+              if (output && typeof output === 'object' && typeof (output as {image?: string}).image === 'string') {
+                return binaryImageResponse(
+                  base64ToBytes((output as {image: string}).image),
+                  'image/jpeg',
+                  {
+                    model: 'stable-diffusion-v1-5-img2img',
+                    modelLabel: 'SD v1.5 Img2Img · Cloudflare',
+                    aspectRatio: safeRatio,
+                    switchedFrom: geminiFailReason,
+                  }
+                );
+              }
+              throw new Error('Workers AI img2img boş yanıt döndürdü');
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              const isAccessDenied = msg.includes('403') || msg.toLowerCase().includes('not allowed');
+              return jsonResponse(
+                {
+                  error: isAccessDenied
+                    ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
+                    : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
+                },
+                isAccessDenied ? 403 : 502
+              );
+            }
+          }
+
+          if (env.CLOUDFLARE_ACCOUNT_ID?.trim() && env.CLOUDFLARE_API_TOKEN?.trim()) {
+            try {
+              const cfRes = await fetch(
+                `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID.trim()}/ai/run/@cf/runwayml/stable-diffusion-v1-5-img2img`,
+                {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN.trim()}`,
+                    'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify(img2imgPayload),
+                }
+              );
+              if (!cfRes.ok) {
+                const t = await cfRes.text().catch(() => '');
+                throw new Error(`Workers AI HTTP ${cfRes.status}: ${t.slice(0, 120)}`);
+              }
+              const ct = cfRes.headers.get('content-type') || '';
+              if (ct.includes('application/json')) {
+                const j = (await cfRes.json()) as {result?: {image?: string}; image?: string};
+                const b64 = j.result?.image || j.image;
+                if (!b64) throw new Error('Workers AI boş görsel döndürdü');
+                return binaryImageResponse(base64ToBytes(b64), 'image/jpeg', {
+                  model: 'stable-diffusion-v1-5-img2img',
+                  modelLabel: 'SD v1.5 Img2Img · Cloudflare',
+                  aspectRatio: safeRatio,
+                  switchedFrom: geminiFailReason,
+                });
+              }
+              if (!cfRes.body) throw new Error('Workers AI boş akış');
+              return binaryImageResponse(
+                cfRes.body,
+                ct.startsWith('image/') ? ct.split(';')[0] : 'image/png',
+                {
+                  model: 'stable-diffusion-v1-5-img2img',
+                  modelLabel: 'SD v1.5 Img2Img · Cloudflare',
+                  aspectRatio: safeRatio,
+                  switchedFrom: geminiFailReason,
+                }
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              const isAccessDenied = msg.includes('403') || msg.toLowerCase().includes('not allowed');
+              return jsonResponse(
+                {
+                  error: isAccessDenied
+                    ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
+                    : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
+                },
+                isAccessDenied ? 403 : 502
+              );
+            }
+          }
+
           return jsonResponse(
             {
-              error: info.isRateLimit
-                ? 'Görsel modelleri için faturalandırmalı Gemini API anahtarı gerekiyor.'
-                : `Görsel üretilemedi: ${text.slice(0, 180)}`,
+              error:
+                'Referans görsel düzenleme ücretsiz Gemini anahtarında kapalıdır; ücretli/Pro GEMINI_API_KEY veya Cloudflare Workers AI (AI binding / API token) gerekiyor.',
             },
-            info.status === 429 ? 429 : 502
+            429
           );
         }
-        const data = (await gRes.json()) as {output_image?: {data?: string; mime_type?: string}};
-        if (!data.output_image?.data) {
-          return jsonResponse({error: 'Görsel çıktısı alınamadı.'}, 502);
-        }
-        const mimeType = data.output_image.mime_type || 'image/png';
-        return jsonResponse({
-          ok: true,
-          imageUrl: `data:${mimeType};base64,${data.output_image.data}`,
-          mimeType,
-          model: safeGeminiModel,
-          modelLabel: safeGeminiModel === 'gemini-nano-banana-3' ? 'Nano Banana 3 · Gemini' : 'Flash Lite · Gemini',
-          aspectRatio: safeRatio,
-        });
       }
 
       let switchedFrom: string | undefined;
@@ -2011,41 +2293,23 @@ Kurallar:
 
       // Primary: Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)
       if (requestedModel !== 'pollinations') {
-        // 1a. Native Pages AI binding (zero API token required!)
         if (env.AI && typeof env.AI.run === 'function') {
           try {
             const output = await env.AI.run('@cf/black-forest-labs/flux-1-schnell', {
               prompt: finalPrompt,
               steps: 4,
             });
+            if (output instanceof ReadableStream || output instanceof ArrayBuffer || output instanceof Uint8Array) {
+              return binaryImageResponse(output as BodyInit, 'image/png', {
+                model: 'flux-1-schnell',
+                modelLabel: 'FLUX.1 Schnell · Cloudflare',
+                aspectRatio: safeRatio,
+              });
+            }
             if (output && typeof output === 'object') {
               const maybeImg = (output as {image?: string}).image;
               if (typeof maybeImg === 'string' && maybeImg.length > 0) {
-                return jsonResponse({
-                  ok: true,
-                  imageUrl: `data:image/jpeg;base64,${maybeImg}`,
-                  mimeType: 'image/jpeg',
-                  model: 'flux-1-schnell',
-                  modelLabel: 'FLUX.1 Schnell · Cloudflare',
-                  aspectRatio: safeRatio,
-                });
-              }
-              if (output instanceof ArrayBuffer) {
-                return jsonResponse({
-                  ok: true,
-                  imageUrl: `data:image/png;base64,${bytesToBase64(output)}`,
-                  mimeType: 'image/png',
-                  model: 'flux-1-schnell',
-                  modelLabel: 'FLUX.1 Schnell · Cloudflare',
-                  aspectRatio: safeRatio,
-                });
-              }
-              if (output instanceof ReadableStream) {
-                const ab = await new Response(output).arrayBuffer();
-                return jsonResponse({
-                  ok: true,
-                  imageUrl: `data:image/png;base64,${bytesToBase64(ab)}`,
-                  mimeType: 'image/png',
+                return binaryImageResponse(base64ToBytes(maybeImg), 'image/jpeg', {
                   model: 'flux-1-schnell',
                   modelLabel: 'FLUX.1 Schnell · Cloudflare',
                   aspectRatio: safeRatio,
@@ -2058,7 +2322,6 @@ Kurallar:
             switchedFrom = 'FLUX.1 Schnell';
           }
         } else if (env.CLOUDFLARE_ACCOUNT_ID?.trim() && env.CLOUDFLARE_API_TOKEN?.trim()) {
-          // 1b. Cloudflare Workers AI REST API fallback
           try {
             const cfRes = await fetch(
               `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID.trim()}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
@@ -2080,25 +2343,22 @@ Kurallar:
               const j = (await cfRes.json()) as {result?: {image?: string}; image?: string};
               const b64 = j.result?.image || j.image;
               if (!b64) throw new Error('Workers AI boş görsel döndürdü');
-              return jsonResponse({
-                ok: true,
-                imageUrl: `data:image/jpeg;base64,${b64}`,
-                mimeType: 'image/jpeg',
+              return binaryImageResponse(base64ToBytes(b64), 'image/jpeg', {
                 model: 'flux-1-schnell',
                 modelLabel: 'FLUX.1 Schnell · Cloudflare',
                 aspectRatio: safeRatio,
               });
             }
-            const ab = await cfRes.arrayBuffer();
-            const mime = ct.startsWith('image/') ? ct.split(';')[0] : 'image/png';
-            return jsonResponse({
-              ok: true,
-              imageUrl: `data:${mime};base64,${bytesToBase64(ab)}`,
-              mimeType: mime,
-              model: 'flux-1-schnell',
-              modelLabel: 'FLUX.1 Schnell · Cloudflare',
-              aspectRatio: safeRatio,
-            });
+            if (!cfRes.body) throw new Error('Workers AI boş görsel döndürdü');
+            return binaryImageResponse(
+              cfRes.body,
+              ct.startsWith('image/') ? ct.split(';')[0] : 'image/png',
+              {
+                model: 'flux-1-schnell',
+                modelLabel: 'FLUX.1 Schnell · Cloudflare',
+                aspectRatio: safeRatio,
+              }
+            );
           } catch (err) {
             lastErrMsg = err instanceof Error ? err.message : String(err);
             switchedFrom = 'FLUX.1 Schnell';
@@ -2108,27 +2368,26 @@ Kurallar:
         }
       }
 
-      // Fallback: Pollinations.ai proxied as data URL (zero CORS issues)
+      // Fallback: Pollinations.ai proxied directly as binary stream (zero Base64 RAM overhead)
       try {
         const {width, height} = ratioToDims(safeRatio);
         const seed = Math.floor(Math.random() * 1_000_000_000);
         const pUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
           finalPrompt
         )}?width=${width}&height=${height}&nologo=true&enhance=true&seed=${seed}`;
-        const pRes = await fetch(pUrl, {method: 'GET', headers: {Accept: 'image/*'}});
-        if (!pRes.ok) {
+        const pRes = await fetch(pUrl, {
+          method: 'GET',
+          headers: {Accept: 'image/*'},
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!pRes.ok || !pRes.body) {
           throw new Error(`Pollinations.ai HTTP ${pRes.status}`);
         }
         const pMime = (pRes.headers.get('content-type') || 'image/jpeg').split(';')[0];
         if (!pMime.startsWith('image/')) {
           throw new Error('Pollinations.ai geçersiz içerik döndürdü');
         }
-        const ab = await pRes.arrayBuffer();
-        if (!ab.byteLength) throw new Error('Pollinations.ai boş görsel döndürdü');
-        return jsonResponse({
-          ok: true,
-          imageUrl: `data:${pMime};base64,${bytesToBase64(ab)}`,
-          mimeType: pMime,
+        return binaryImageResponse(pRes.body, pMime, {
           model: 'pollinations',
           modelLabel: 'Pollinations.ai',
           aspectRatio: safeRatio,
@@ -2139,6 +2398,80 @@ Kurallar:
         return jsonResponse(
           {
             error: `Görsel üretilemedi: ${lastErrMsg ? `${lastErrMsg} · ` : ''}${pMsg}`.slice(0, 220),
+          },
+          502
+        );
+      }
+    }
+
+    // POST /api/voice/transcribe — Canlı Küre Hızlı Ses (Groq Whisper whisper-large-v3-turbo)
+    if (pathname === '/api/voice/transcribe') {
+      if (method !== 'POST') return methodNotAllowed(pathname, 'POST, OPTIONS', method);
+      const auth = await authenticateRequest(request, env);
+      if (!auth.ok) {
+        return jsonResponse({error: auth.error, banned: Boolean(auth.ban), ban: auth.ban}, auth.status);
+      }
+      const groqKey = env.GROQ_API_KEY?.trim();
+      if (!groqKey) {
+        return jsonResponse({error: 'Groq Whisper için GROQ_API_KEY tanımlı değil.'}, 503);
+      }
+
+      const rawBytes = await request.arrayBuffer();
+      if (rawBytes.byteLength < 64) {
+        return jsonResponse({error: 'Ses kaydı çok kısa veya boş.'}, 400);
+      }
+
+      const headerMime = (
+        request.headers.get('x-audio-mime') ||
+        request.headers.get('content-type') ||
+        'audio/webm'
+      )
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const safeMime = headerMime.startsWith('audio/') ? headerMime : 'audio/webm';
+      const ext =
+        safeMime.includes('mp4') || safeMime.includes('m4a')
+          ? 'm4a'
+          : safeMime.includes('ogg')
+            ? 'ogg'
+            : safeMime.includes('wav')
+              ? 'wav'
+              : safeMime.includes('mpeg') || safeMime.includes('mp3')
+                ? 'mp3'
+                : 'webm';
+
+      try {
+        const form = new FormData();
+        form.append('file', new Blob([rawBytes], {type: safeMime}), `speech.${ext}`);
+        form.append('model', 'whisper-large-v3-turbo');
+        form.append('language', 'tr');
+        form.append('response_format', 'json');
+
+        const gRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${groqKey}`},
+          signal: AbortSignal.timeout(12000),
+          body: form,
+        });
+        if (!gRes.ok) {
+          const errText = await gRes.text().catch(() => '');
+          return jsonResponse(
+            {error: `Groq Whisper hatası (${gRes.status}): ${errText.slice(0, 140)}`},
+            502
+          );
+        }
+        const data = (await gRes.json()) as {text?: string};
+        return jsonResponse({
+          ok: true,
+          text: (data.text || '').trim(),
+          model: 'whisper-large-v3-turbo',
+          provider: 'groq',
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            error: `Ses çözümlenemedi: ${err instanceof Error ? err.message.slice(0, 140) : String(err)}`,
           },
           502
         );
