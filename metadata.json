@@ -1,0 +1,6 @@
+{
+  "name": "BurakAI",
+  "description": "Akıllı model havuzu, Neural Chat, Canlı Küre sesli asistan, Resim Stüdyosu, Web Oluşturucu ve Yıldız Patlat ile yenilenen yeni nesil yapay zeka çalışma alanı.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

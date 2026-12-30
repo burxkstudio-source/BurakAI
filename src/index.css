@@ -1,0 +1,965 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --bg-canvas: #f8fafd;
+    --bg-surface: rgba(255, 255, 255, 0.82);
+    --bg-elevated: rgba(255, 255, 255, 0.94);
+    --border-hairline: rgba(15, 23, 42, 0.075);
+    --border-strong: rgba(15, 23, 42, 0.14);
+    --accent-cobalt: #2563eb;
+    --accent-sky: #0ea5e9;
+    --accent-indigo: #4f46e5;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--bg-canvas);
+    font-family: var(--font-sans);
+    color: #0f172a;
+    overflow: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Crisp porcelain scrollbars */
+.custom-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.custom-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.custom-scroll::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.13);
+  border-radius: 999px;
+}
+.custom-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.28);
+}
+
+/* Luminous Frosted White Glass Surfaces */
+.glass-panel {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, rgba(248, 251, 255, 0.8) 100%);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    0 20px 44px -26px rgba(15, 23, 42, 0.16),
+    0 4px 16px -8px rgba(59, 130, 246, 0.1);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}
+
+.glass-sidebar {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.84) 0%, rgba(244, 248, 255, 0.72) 100%);
+  border-right: 1px solid rgba(15, 23, 42, 0.075);
+  box-shadow:
+    inset -1px 0 0 rgba(255, 255, 255, 0.9),
+    12px 0 36px -28px rgba(37, 99, 235, 0.16);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+}
+
+.glass-card {
+  position: relative;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.8);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 12px 28px -20px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  transition:
+    transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.glass-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    320px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(14, 165, 233, 0.13),
+    rgba(79, 70, 229, 0.06) 35%,
+    transparent 70%
+  );
+  transition: opacity 260ms ease;
+}
+
+.glass-card:hover {
+  transform: translateY(-3px);
+  border-color: rgba(14, 165, 233, 0.38);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 20px 38px -20px rgba(14, 165, 233, 0.25),
+    0 4px 12px -4px rgba(15, 23, 42, 0.06);
+}
+
+.glass-card:hover::before {
+  opacity: 1;
+}
+
+/* ============================================================
+   LIQUID WATER-FILL BUTTON EFFECTS (GPU-composited wave rise!)
+   ============================================================ */
+.btn-liquid {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  transition:
+    color 360ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 320ms ease,
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 320ms ease;
+}
+
+.btn-liquid::before,
+.btn-liquid::after {
+  content: "";
+  position: absolute;
+  left: -40%;
+  width: 180%;
+  height: 220%;
+  top: 108%;
+  border-radius: 42%;
+  z-index: -1;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 680ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btn-liquid::before {
+  background: linear-gradient(135deg, #0ea5e9 0%, #2563eb 55%, #4f46e5 100%);
+  transform: translate3d(0, 0, 0) rotate(0deg);
+}
+
+.btn-liquid::after {
+  background: rgba(56, 189, 248, 0.45);
+  border-radius: 38%;
+  top: 104%;
+  transition: transform 760ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform: translate3d(0, 0, 0) rotate(40deg);
+}
+
+.btn-liquid:hover:not(:disabled)::before {
+  transform: translate3d(0, -68%, 0) rotate(110deg);
+}
+
+.btn-liquid:hover:not(:disabled)::after {
+  transform: translate3d(0, -66%, 0) rotate(180deg);
+}
+
+.btn-liquid:hover:not(:disabled) {
+  color: #ffffff !important;
+  border-color: transparent !important;
+  box-shadow: 0 14px 32px -10px rgba(37, 99, 235, 0.42);
+  transform: translateY(-1px);
+}
+
+.btn-liquid:active:not(:disabled) {
+  transform: translateY(0) scale(0.985);
+}
+
+/* Water-fill variant with sky-pearl liquid for dark/primary buttons */
+.btn-liquid-primary {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+  color: #ffffff;
+  transition:
+    transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 320ms ease;
+}
+
+.btn-liquid-primary::before,
+.btn-liquid-primary::after {
+  content: "";
+  position: absolute;
+  left: -40%;
+  width: 180%;
+  height: 240%;
+  top: 110%;
+  border-radius: 41%;
+  z-index: -1;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 720ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btn-liquid-primary::before {
+  background: linear-gradient(125deg, #0284c7 0%, #2563eb 52%, #6366f1 100%);
+  transform: translate3d(0, 0, 0) rotate(0deg);
+}
+
+.btn-liquid-primary::after {
+  background: rgba(125, 211, 252, 0.42);
+  border-radius: 36%;
+  top: 105%;
+  transition: transform 800ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform: translate3d(0, 0, 0) rotate(55deg);
+}
+
+.btn-liquid-primary:hover:not(:disabled)::before {
+  transform: translate3d(0, -70%, 0) rotate(125deg);
+}
+
+.btn-liquid-primary:hover:not(:disabled)::after {
+  transform: translate3d(0, -68%, 0) rotate(195deg);
+}
+
+.btn-liquid-primary:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow:
+    0 18px 40px -12px rgba(37, 99, 235, 0.5),
+    0 4px 12px -4px rgba(14, 165, 233, 0.3);
+}
+
+.btn-liquid-primary:active:not(:disabled) {
+  transform: translateY(0) scale(0.985);
+}
+
+/* Amber water-fill for Coin / Yıldız Patlat actions */
+.btn-liquid-amber {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  transition: color 360ms ease, border-color 320ms ease, transform 180ms ease, box-shadow 320ms ease;
+}
+
+.btn-liquid-amber::before {
+  content: "";
+  position: absolute;
+  left: -40%;
+  width: 180%;
+  height: 240%;
+  top: 112%;
+  border-radius: 42%;
+  background: linear-gradient(135deg, #f59e0b 0%, #f97316 100%);
+  z-index: -1;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 680ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btn-liquid-amber:hover:not(:disabled)::before {
+  transform: translate3d(0, -72%, 0) rotate(120deg);
+}
+
+.btn-liquid-amber:hover:not(:disabled) {
+  color: #ffffff !important;
+  border-color: transparent !important;
+  box-shadow: 0 12px 26px -10px rgba(245, 158, 11, 0.55);
+}
+
+/* Emerald water-fill for Web Builder */
+.btn-liquid-emerald {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  transition: color 360ms ease, border-color 320ms ease, transform 180ms ease, box-shadow 320ms ease;
+}
+.btn-liquid-emerald::before {
+  content: "";
+  position: absolute;
+  left: -40%;
+  width: 180%;
+  height: 240%;
+  top: 112%;
+  border-radius: 42%;
+  background: linear-gradient(135deg, #10b981 0%, #0d9488 100%);
+  z-index: -1;
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 680ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.btn-liquid-emerald:hover:not(:disabled)::before {
+  transform: translate3d(0, -72%, 0) rotate(120deg);
+}
+.btn-liquid-emerald:hover:not(:disabled) {
+  color: #ffffff !important;
+  border-color: transparent !important;
+  box-shadow: 0 12px 28px -10px rgba(16, 185, 129, 0.5);
+}
+
+/* ============================================================
+   PORCELAIN SILK AMBIENT BACKGROUND ANIMATIONS (GPU-only)
+   ============================================================ */
+@keyframes silkDriftA {
+  0%, 100% {
+    transform: translate3d(-6%, -4%, 0) rotate(0deg) scale(1);
+  }
+  50% {
+    transform: translate3d(8%, 6%, 0) rotate(14deg) scale(1.12);
+  }
+}
+
+@keyframes silkDriftB {
+  0%, 100% {
+    transform: translate3d(5%, 5%, 0) rotate(0deg) scale(1.06);
+  }
+  50% {
+    transform: translate3d(-7%, -6%, 0) rotate(-18deg) scale(0.95);
+  }
+}
+
+@keyframes silkDriftC {
+  0%, 100% {
+    transform: translate3d(0%, 2%, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(5%, -5%, 0) scale(1.14);
+  }
+}
+
+@keyframes orbFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(0, -18px, 0) rotate(6deg);
+  }
+}
+
+@keyframes orbFloatReverse {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(0, 16px, 0) rotate(-8deg);
+  }
+}
+
+@keyframes shimmerSweep {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+.animate-silk-a {
+  will-change: transform;
+  animation: silkDriftA 18s ease-in-out infinite;
+}
+
+.animate-silk-b {
+  will-change: transform;
+  animation: silkDriftB 23s ease-in-out infinite;
+}
+
+.animate-silk-c {
+  will-change: transform;
+  animation: silkDriftC 20s ease-in-out infinite;
+}
+
+.animate-orb-float {
+  will-change: transform;
+  animation: orbFloat 9s ease-in-out infinite;
+}
+
+.animate-orb-float-rev {
+  will-change: transform;
+  animation: orbFloatReverse 12s ease-in-out infinite;
+}
+
+.text-shimmer {
+  background: linear-gradient(
+    110deg,
+    #0f172a 0%,
+    #0284c7 26%,
+    #2563eb 50%,
+    #4f46e5 74%,
+    #0f172a 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmerSweep 7.5s ease-in-out infinite;
+}
+
+/* Click caustic ripple */
+@keyframes causticRipple {
+  0% {
+    transform: translate(-50%, -50%) scale(0.15);
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(3.2);
+    opacity: 0;
+  }
+}
+
+.caustic-ripple {
+  position: fixed;
+  width: 72px;
+  height: 72px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(14, 165, 233, 0.5);
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.16), transparent 70%);
+  pointer-events: none;
+  z-index: 4;
+  will-change: transform, opacity;
+  animation: causticRipple 850ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Animated View & Message transitions (blur only on desktop for mobile smoothness) */
+@keyframes viewEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes viewEnterDesktop {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+    transform: translate3d(0, 12px, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0px);
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-view-enter {
+  animation: viewEnter 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (min-width: 768px) {
+  .animate-view-enter {
+    animation: viewEnterDesktop 380ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+}
+
+/* Sliding light sheen for Sidebar navigation items */
+.nav-item-glass {
+  position: relative;
+  overflow: hidden;
+  transition:
+    background-color 220ms ease,
+    color 220ms ease,
+    transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 220ms ease;
+}
+
+.nav-item-glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.72) 48%,
+    rgba(186, 230, 253, 0.32) 56%,
+    transparent 76%
+  );
+  transform: translate3d(-120%, 0, 0);
+  transition: transform 620ms cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+}
+
+.nav-item-glass:hover::after {
+  transform: translate3d(120%, 0, 0);
+}
+
+.nav-item-glass:hover {
+  transform: translate3d(2px, 0, 0);
+  background-color: rgba(255, 255, 255, 0.8);
+}
+
+/* Animated blue-purple gradient border for Premium Input Dock */
+@keyframes gradientBorderShift {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.input-dock-glow {
+  position: relative;
+  padding: 1.5px;
+  border-radius: 1.35rem;
+  background: linear-gradient(
+    120deg,
+    rgba(56, 189, 248, 0.45),
+    rgba(37, 99, 235, 0.35),
+    rgba(139, 92, 246, 0.42),
+    rgba(56, 189, 248, 0.45)
+  );
+  background-size: 260% 260%;
+  animation: gradientBorderShift 8s ease-in-out infinite;
+  box-shadow:
+    0 18px 46px -22px rgba(37, 99, 235, 0.24),
+    0 4px 18px -10px rgba(139, 92, 246, 0.16);
+  transition: box-shadow 260ms ease, transform 260ms ease;
+}
+
+.input-dock-glow:focus-within {
+  background: linear-gradient(
+    120deg,
+    rgba(14, 165, 233, 0.85),
+    rgba(37, 99, 235, 0.85),
+    rgba(139, 92, 246, 0.85),
+    rgba(14, 165, 233, 0.85)
+  );
+  background-size: 260% 260%;
+  box-shadow:
+    0 24px 54px -20px rgba(37, 99, 235, 0.34),
+    0 0 0 4px rgba(56, 189, 248, 0.12);
+}
+
+/* AI Thinking orbital pulse dots */
+@keyframes neuralDotBounce {
+  0%, 80%, 100% {
+    transform: scale(0.65) translate3d(0, 0, 0);
+    opacity: 0.45;
+  }
+  40% {
+    transform: scale(1.15) translate3d(0, -3px, 0);
+    opacity: 1;
+  }
+}
+
+.neural-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  animation: neuralDotBounce 1.2s ease-in-out infinite;
+}
+
+.neural-dot-1 {
+  background: #0ea5e9;
+  animation-delay: 0ms;
+}
+.neural-dot-2 {
+  background: #2563eb;
+  animation-delay: 160ms;
+}
+.neural-dot-3 {
+  background: #7c3aed;
+  animation-delay: 320ms;
+}
+
+/* Dropdown pop entrance */
+@keyframes dropdownPop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-dropdown {
+  transform-origin: bottom left;
+  animation: dropdownPop 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Model Status Indicator pulse */
+@keyframes statusPing {
+  0% {
+    transform: scale(1);
+    opacity: 0.65;
+  }
+  75%, 100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+.status-dot {
+  position: relative;
+  display: inline-flex;
+  height: 8px;
+  width: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.status-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: inherit;
+  animation: statusPing 2.2s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+/* Premium Coin Badge Gloss & Pop */
+@keyframes coinGloss {
+  0%, 72%, 100% {
+    transform: translate3d(-140%, 0, 0) skewX(-20deg);
+  }
+  88% {
+    transform: translate3d(240%, 0, 0) skewX(-20deg);
+  }
+}
+
+@keyframes coinBump {
+  0% { transform: scale(1); }
+  35% { transform: scale(1.09); }
+  100% { transform: scale(1); }
+}
+
+.coin-badge {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(135deg, rgba(255, 251, 235, 0.96) 0%, rgba(254, 243, 199, 0.92) 55%, rgba(255, 255, 255, 0.96) 100%);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 6px 18px -10px rgba(245, 158, 11, 0.45);
+}
+
+.coin-badge::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 42%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.78), transparent);
+  animation: coinGloss 5.5s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.coin-bump {
+  animation: coinBump 360ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Splash Orbit spin */
+@keyframes splashOrbitSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.splash-orbit-spin {
+  transform-origin: center;
+  animation: splashOrbitSpin 9s linear infinite;
+}
+
+.splash-orbit-spin-rev {
+  transform-origin: center;
+  animation: splashOrbitSpin 13s linear infinite reverse;
+}
+
+/* Toast Notification Progress */
+@keyframes toastProgress {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
+.toast-progress {
+  transform-origin: left center;
+  animation: toastProgress 3400ms linear forwards;
+}
+
+/* Tactile Floating Action Button */
+.fab-tool {
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 220ms ease,
+    border-color 220ms ease;
+}
+
+.fab-tool:hover:not(:disabled) {
+  transform: translate3d(0, -1.5px, 0);
+  box-shadow: 0 8px 18px -10px rgba(37, 99, 235, 0.35);
+}
+
+.fab-tool:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+@keyframes messagePop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-message {
+  animation: messagePop 300ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes cursorBlink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+.stream-cursor::after {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  background: #0284c7;
+  border-radius: 2px;
+  animation: cursorBlink 900ms steps(1) infinite;
+}
+
+/* ============================================================
+   MOBILE-SILKY OPENING SPLASH ANIMATIONS (Zero heavy blur!)
+   ============================================================ */
+@keyframes splashRingDraw {
+  from {
+    stroke-dashoffset: 180;
+    opacity: 0.2;
+  }
+  to {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes splashCorePop {
+  0% {
+    transform: scale(0.35);
+    opacity: 0;
+  }
+  65% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes splashTextRise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes splashWaveExpand {
+  0% {
+    transform: scale(0.7);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+@keyframes splashProgressFill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes splashCurtainOut {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.045);
+  }
+}
+
+.splash-ring-draw {
+  stroke-dasharray: 180;
+  animation: splashRingDraw 950ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.splash-core-pop {
+  transform-origin: center;
+  animation: splashCorePop 750ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.splash-wave-expand {
+  will-change: transform, opacity;
+  animation: splashWaveExpand 1250ms cubic-bezier(0.16, 1, 0.3, 1) 250ms forwards;
+}
+
+.splash-text-rise {
+  opacity: 0;
+  animation: splashTextRise 620ms cubic-bezier(0.16, 1, 0.3, 1) 340ms forwards;
+}
+
+.splash-sub-rise {
+  opacity: 0;
+  animation: splashTextRise 580ms cubic-bezier(0.16, 1, 0.3, 1) 520ms forwards;
+}
+
+.splash-progress-fill {
+  transform-origin: left center;
+  animation: splashProgressFill 1450ms cubic-bezier(0.22, 1, 0.36, 1) 180ms forwards;
+}
+
+.splash-exit {
+  animation: splashCurtainOut 420ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+/* Crisp Editorial White Markdown Prose */
+.burak-prose {
+  font-size: 0.945rem;
+  line-height: 1.7;
+  color: #1e293b;
+}
+.burak-prose p {
+  margin-top: 0.55em;
+  margin-bottom: 0.55em;
+}
+.burak-prose p:first-child { margin-top: 0; }
+.burak-prose p:last-child { margin-bottom: 0; }
+.burak-prose h1,
+.burak-prose h2,
+.burak-prose h3,
+.burak-prose h4 {
+  font-family: var(--font-display);
+  color: #0f172a;
+  font-weight: 700;
+  margin-top: 1.1em;
+  margin-bottom: 0.45em;
+  letter-spacing: -0.02em;
+}
+.burak-prose h1 { font-size: 1.35rem; }
+.burak-prose h2 { font-size: 1.18rem; }
+.burak-prose h3 { font-size: 1.05rem; }
+.burak-prose ul,
+.burak-prose ol {
+  margin: 0.5em 0;
+  padding-left: 1.35em;
+}
+.burak-prose ul { list-style-type: disc; }
+.burak-prose ol { list-style-type: decimal; }
+.burak-prose li { margin: 0.25em 0; }
+.burak-prose a {
+  color: #0284c7;
+  text-decoration: underline;
+  text-decoration-color: rgba(2, 132, 199, 0.35);
+  text-underline-offset: 3px;
+}
+.burak-prose a:hover { color: #0369a1; }
+.burak-prose blockquote {
+  border: 1px solid rgba(14, 165, 233, 0.22);
+  background: rgba(14, 165, 233, 0.05);
+  border-radius: 12px;
+  padding: 0.65rem 0.95rem;
+  margin: 0.75em 0;
+  color: #334155;
+}
+.burak-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  font-size: 0.86rem;
+}
+.burak-prose th,
+.burak-prose td {
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+.burak-prose th {
+  background: rgba(15, 23, 42, 0.035);
+  color: #0f172a;
+  font-weight: 600;
+}
+.burak-prose :not(pre) > code {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  background: rgba(14, 165, 233, 0.1);
+  color: #0369a1;
+  padding: 0.15em 0.44em;
+  border-radius: 6px;
+}
+.burak-prose hr {
+  border: none;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  margin: 1em 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-silk-a,
+  .animate-silk-b,
+  .animate-silk-c,
+  .animate-orb-float,
+  .animate-orb-float-rev,
+  .text-shimmer,
+  .caustic-ripple,
+  .animate-view-enter,
+  .animate-message,
+  .animate-dropdown,
+  .input-dock-glow,
+  .neural-dot,
+  .status-dot::after,
+  .coin-badge::after,
+  .coin-bump,
+  .toast-progress,
+  .stream-cursor::after,
+  .splash-ring-draw,
+  .splash-core-pop,
+  .splash-wave-expand,
+  .splash-text-rise,
+  .splash-sub-rise,
+  .splash-progress-fill,
+  .splash-orbit-spin,
+  .splash-orbit-spin-rev,
+  .splash-exit {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+    filter: none !important;
+  }
+  .btn-liquid::before,
+  .btn-liquid::after,
+  .btn-liquid-primary::before,
+  .btn-liquid-primary::after,
+  .btn-liquid-amber::before,
+  .btn-liquid-emerald::before,
+  .nav-item-glass::after,
+  .fab-tool {
+    transition: none !important;
+  }
+}
