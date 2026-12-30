@@ -181,9 +181,12 @@ app.get('/api/auth/status', async (req, res) => {
     const adminExists = (await countAdmins()) > 0;
     const hasConfiguredAdmin = Boolean(process.env.ADMIN_USERNAME?.trim());
 
+    const storageMode = getStorageMode();
     res.json({
       ok: true,
-      storageMode: getStorageMode(),
+      storageMode,
+      d1Source: storageMode === 'd1' ? 'rest' : 'memory',
+      backend: 'express',
       banned: Boolean(ipBan),
       ban: ipBan,
       needsFirstAdmin: !adminExists && !hasConfiguredAdmin,
@@ -237,7 +240,7 @@ app.post('/api/auth/register', async (req, res) => {
 
     const now = Date.now();
     const userId = crypto.randomUUID();
-    const passwordHash = hashPassword(password as string);
+    const passwordHash = await hashPassword(password as string);
 
     const newUser = {
       id: userId,
@@ -298,7 +301,7 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     const user = await findUserByUsername(username);
-    if (!user || !verifyPassword(password, user.password_hash)) {
+    if (!user || !(await verifyPassword(password, user.password_hash))) {
       res.status(401).json({error: 'Kullanıcı adı veya şifre hatalı.'});
       return;
     }
@@ -536,11 +539,14 @@ app.delete('/api/admin/messages/:id', requireAdmin, async (req: AuthedRequest, r
 
 app.get('/api/pool/status', (_req, res) => {
   const providers = getProviderStatuses();
+  const storageMode = getStorageMode();
   res.json({
     ok: true,
     hasApiKey: providers.gemini || providers.groq || providers.openai,
     providers,
-    storageMode: getStorageMode(),
+    storageMode,
+    d1Source: storageMode === 'd1' ? 'rest' : 'memory',
+    backend: 'express',
     models: getPoolSnapshot(),
     timestamp: Date.now(),
   });
@@ -1056,6 +1062,47 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
         : `Görsel üretilemedi: ${info.message.slice(0, 180)}`;
     res.status(info.status === 429 ? 429 : 502).json({error: message});
   }
+});
+
+// Explicit JSON 405 & 404 guards so /api/* never returns HTML fallback
+app.all('/api/auth/register', (req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS');
+  res.status(405).json({error: `/api/auth/register yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/auth/login', (req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS');
+  res.status(405).json({error: `/api/auth/login yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/auth/logout', (req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS');
+  res.status(405).json({error: `/api/auth/logout yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/auth/me', (req, res) => {
+  res.setHeader('Allow', 'GET, OPTIONS');
+  res.status(405).json({error: `/api/auth/me yalnızca GET isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/auth/status', (req, res) => {
+  res.setHeader('Allow', 'GET, OPTIONS');
+  res.status(405).json({error: `/api/auth/status yalnızca GET isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/pool/status', (req, res) => {
+  res.setHeader('Allow', 'GET, OPTIONS');
+  res.status(405).json({error: `/api/pool/status yalnızca GET isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/pool/reset', (req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS');
+  res.status(405).json({error: `/api/pool/reset yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/builder/generate', (req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS');
+  res.status(405).json({error: `/api/builder/generate yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/image/generate', (req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS');
+  res.status(405).json({error: `/api/image/generate yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/*', (req, res) => {
+  res.status(404).json({error: `API uç noktası bulunamadı: ${req.method} ${req.path}`});
 });
 
 // HTTP Server & Authenticated WebSocket Server for Canlı Küre

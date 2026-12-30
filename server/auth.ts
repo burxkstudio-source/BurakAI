@@ -44,14 +44,85 @@ export function validatePassword(password: unknown): string | null {
   return null;
 }
 
-export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `scrypt$${salt}$${derived}`;
+const PBKDF2_ITERATIONS = 100_000;
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(Math.floor(hex.length / 2));
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const saltBytes = crypto.randomBytes(16);
+  const key = await crypto.webcrypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.webcrypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: saltBytes,
+      iterations: PBKDF2_ITERATIONS,
+    },
+    key,
+    256
+  );
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${bytesToHex(saltBytes)}$${bytesToHex(new Uint8Array(bits))}`;
+}
+
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.split('$');
+  if (parts[0] === 'pbkdf2' && parts.length === 4) {
+    const iterations = Number(parts[1]);
+    const saltHex = parts[2];
+    const hashHex = parts[3];
+    if (!Number.isFinite(iterations) || iterations < 10_000 || !saltHex || !hashHex) return false;
+    try {
+      const saltBytes = hexToBytes(saltHex);
+      const expected = hexToBytes(hashHex);
+      const key = await crypto.webcrypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(password),
+        'PBKDF2',
+        false,
+        ['deriveBits']
+      );
+      const bits = await crypto.webcrypto.subtle.deriveBits(
+        {
+          name: 'PBKDF2',
+          hash: 'SHA-256',
+          salt: saltBytes,
+          iterations,
+        },
+        key,
+        expected.length * 8
+      );
+      return constantTimeEqual(new Uint8Array(bits), expected);
+    } catch {
+      return false;
+    }
+  }
+
+  // Legacy Node.js scrypt format compatibility
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, hashHex] = parts;
   if (!salt || !hashHex) return false;

@@ -1,0 +1,23 @@
+# Cloudflare Pages + D1 reference configuration (copy to wrangler.toml when deploying via CLI)
+# On Cloudflare Pages Dashboard, you can instead add the binding under:
+#   Settings > Bindings > D1 database bindings  (Variable name: DB)
+
+name = "burakai"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "burakai-db"
+database_id = "YOUR_CLOUDFLARE_D1_DATABASE_ID"
+
+# Environment variables / secrets to configure in Cloudflare Pages Dashboard:
+#   GEMINI_API_KEY
+#   GROQ_API_KEY
+#   OPENAI_API_KEY
+#   ADMIN_USERNAME (optional — if omitted, the first registered account becomes admin)
+#
+# Alternative to [[d1_databases]] binding (REST API fallback):
+#   CLOUDFLARE_ACCOUNT_ID
+#   CLOUDFLARE_D1_DATABASE_ID
+#   CLOUDFLARE_API_TOKEN
