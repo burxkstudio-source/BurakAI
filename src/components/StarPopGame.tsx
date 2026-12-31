@@ -1,19 +1,17 @@
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Clock, Coins, Flame, History, Orbit, Sparkles, Star} from 'lucide-react';
-import type {StarDropRarity, StarDropRecord} from '../types';
-import {
-  loadLastStarDrop,
-  loadStarHistory,
-  loadStarStreak,
-  saveLastStarDrop,
-  saveStarHistory,
-  saveStarStreak,
-} from '../lib/storage';
+import type {BanInfo, StarDropRarity, StarDropRecord} from '../types';
 import {playRarityReveal, playStarCharge} from '../lib/sounds';
+import type {NoticeTone} from './NotificationCenter';
 
 interface StarPopGameProps {
-  onEarnCoins: (amount: number) => void;
+  coins: number;
+  onBalanceChange: (coins: number) => void;
   soundEnabled: boolean;
+  authToken: string;
+  onBanned: (ban: BanInfo) => void;
+  onUnauthorized: () => void;
+  onNotify?: (title: string, message?: string, tone?: NoticeTone) => void;
 }
 
 interface LootEntry {
@@ -100,14 +98,11 @@ const COSMIC_LOOT_TABLE: LootEntry[] = [
 
 const COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
-function rollCosmicLoot(): LootEntry {
-  const r = Math.random() * 100;
-  let acc = 0;
-  for (const item of COSMIC_LOOT_TABLE) {
-    acc += item.chance;
-    if (r <= acc) return item;
-  }
-  return COSMIC_LOOT_TABLE[COSMIC_LOOT_TABLE.length - 1];
+function findLootEntry(rarity: StarDropRarity): LootEntry {
+  return (
+    COSMIC_LOOT_TABLE.find((item) => item.rarity === rarity) ||
+    COSMIC_LOOT_TABLE[COSMIC_LOOT_TABLE.length - 1]
+  );
 }
 
 function formatCountdown(ms: number): string {
@@ -164,11 +159,22 @@ function LootGlyph({rarity, size = 44}: {rarity: StarDropRarity; size?: number})
   );
 }
 
-export function StarPopGame({onEarnCoins, soundEnabled}: StarPopGameProps) {
-  const [lastDropTs, setLastDropTs] = useState<number>(() => loadLastStarDrop());
-  const [history, setHistory] = useState<StarDropRecord[]>(() => loadStarHistory());
-  const [streak, setStreak] = useState<number>(() => loadStarStreak());
+export function StarPopGame({
+  onBalanceChange,
+  soundEnabled,
+  authToken,
+  onBanned,
+  onUnauthorized,
+  onNotify,
+}: StarPopGameProps) {
+  const [lastDropTs, setLastDropTs] = useState<number>(0);
+  const [history, setHistory] = useState<StarDropRecord[]>([]);
+  const [streak, setStreak] = useState<number>(0);
+  const [loadingStatus, setLoadingStatus] = useState<boolean>(true);
+  const [claiming, setClaiming] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [now, setNow] = useState<number>(() => Date.now());
+  const serverOffsetRef = useRef<number>(0);
 
   const [taps, setTaps] = useState(0); // 0 -> 1 -> 2 -> 3 = SHATTER!
   const [bursting, setBursting] = useState(false);
@@ -179,13 +185,66 @@ export function StarPopGame({onEarnCoins, soundEnabled}: StarPopGameProps) {
   >([]);
   const flashAlphaRef = useRef(0);
 
+  const fetchStarStatus = useCallback(async () => {
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/star-pop/status', {
+        credentials: 'include',
+        headers: authToken ? {Authorization: `Bearer ${authToken}`} : undefined,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        coins?: number;
+        lastStarAt?: number | null;
+        starStreak?: number;
+        serverNow?: number;
+        history?: StarDropRecord[];
+        error?: string;
+        banned?: boolean;
+        ban?: BanInfo;
+      };
+      if (res.status === 403 && data.banned && data.ban) {
+        onBanned(data.ban);
+        return;
+      }
+      if (res.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Yıldız durumu alınamadı.');
+        return;
+      }
+      if (typeof data.serverNow === 'number' && Number.isFinite(data.serverNow)) {
+        serverOffsetRef.current = data.serverNow - Date.now();
+        setNow(data.serverNow);
+      }
+      if (typeof data.coins === 'number' && Number.isFinite(data.coins)) {
+        onBalanceChange(data.coins);
+      }
+      setLastDropTs(typeof data.lastStarAt === 'number' ? data.lastStarAt : 0);
+      setStreak(typeof data.starStreak === 'number' ? data.starStreak : 0);
+      if (Array.isArray(data.history)) {
+        setHistory(data.history);
+      }
+    } catch {
+      setErrorMsg('Sunucuya ulaşılamadı. Bağlantını kontrol edip tekrar dene.');
+    } finally {
+      setLoadingStatus(false);
+    }
+  }, [authToken, onBalanceChange, onBanned, onUnauthorized]);
+
   useEffect(() => {
-    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    fetchStarStatus();
+  }, [fetchStarStatus]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now() + serverOffsetRef.current), 1000);
     return () => window.clearInterval(id);
   }, []);
 
-  const remainingMs = Math.max(0, lastDropTs + COOLDOWN_MS - now);
-  const canOpen = remainingMs <= 0;
+  const remainingMs = lastDropTs > 0 ? Math.max(0, lastDropTs + COOLDOWN_MS - now) : 0;
+  const canOpen = !loadingStatus && remainingMs <= 0;
 
   // Lightweight particle explosion canvas
   useEffect(() => {
@@ -269,8 +328,8 @@ export function StarPopGame({onEarnCoins, soundEnabled}: StarPopGameProps) {
     }
   };
 
-  const handleStarTap = () => {
-    if (!canOpen || bursting || revealed) return;
+  const handleStarTap = async () => {
+    if (!canOpen || bursting || claiming || revealed) return;
 
     const nextTaps = taps + 1;
     setTaps(nextTaps);
@@ -281,45 +340,91 @@ export function StarPopGame({onEarnCoins, soundEnabled}: StarPopGameProps) {
       return;
     }
 
-    // 3rd tap: SHATTER & REVEAL!
+    // 3rd tap: Request server-authoritative Star Pop reward (no client reward/timestamp sent)
+    setClaiming(true);
     setBursting(true);
-    const loot = rollCosmicLoot();
-    const openNow = Date.now();
+    setErrorMsg(null);
 
-    // Calculate streak (continue if opened within 48 hours of previous drop)
-    const continuedStreak =
-      lastDropTs > 0 && openNow - lastDropTs <= 48 * 60 * 60 * 1000 ? streak + 1 : 1;
-    const streakBonus = Math.min(5, Math.floor(continuedStreak / 3));
-    const totalCoins = loot.coins + streakBonus;
+    try {
+      const res = await fetch('/api/star-pop', {
+        method: 'POST',
+        credentials: 'include',
+        headers: authToken ? {Authorization: `Bearer ${authToken}`} : undefined,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        coins?: number;
+        lastStarAt?: number | null;
+        starStreak?: number;
+        serverNow?: number;
+        streakBonus?: number;
+        totalReward?: number;
+        drop?: StarDropRecord;
+        banned?: boolean;
+        ban?: BanInfo;
+      };
 
-    flashAlphaRef.current = 0.85;
-    emitBurst([loot.ringColor, '#38BDF8', '#F59E0B', '#6366F1', '#FFFFFF'], 72);
-    if (soundEnabled) playRarityReveal(loot.soundTier);
+      if (typeof data.serverNow === 'number' && Number.isFinite(data.serverNow)) {
+        serverOffsetRef.current = data.serverNow - Date.now();
+        setNow(data.serverNow);
+      }
+      if (typeof data.coins === 'number' && Number.isFinite(data.coins)) {
+        onBalanceChange(data.coins);
+      }
+      if (res.status === 403 && data.banned && data.ban) {
+        setBursting(false);
+        setTaps(0);
+        onBanned(data.ban);
+        return;
+      }
+      if (res.status === 401) {
+        setBursting(false);
+        setTaps(0);
+        onUnauthorized();
+        return;
+      }
+      if (res.status === 429) {
+        if (typeof data.lastStarAt === 'number') setLastDropTs(data.lastStarAt);
+        if (typeof data.starStreak === 'number') setStreak(data.starStreak);
+        setBursting(false);
+        setTaps(0);
+        const msg = data.error || 'Günlük yıldız hakkın henüz dolmadı.';
+        setErrorMsg(msg);
+        onNotify?.('Bekleme süresi devam ediyor', msg, 'warning');
+        return;
+      }
+      if (!res.ok || !data.drop) {
+        throw new Error(data.error || 'Yıldız patlatılamadı. Lütfen tekrar dene.');
+      }
 
-    window.setTimeout(() => {
+      const loot = findLootEntry(data.drop.rarity);
+      const streakBonus =
+        typeof data.streakBonus === 'number' ? data.streakBonus : data.drop.streakBonus;
+      const totalReward =
+        typeof data.totalReward === 'number' ? data.totalReward : data.drop.coins + streakBonus;
+
+      flashAlphaRef.current = 0.85;
+      emitBurst([loot.ringColor, '#38BDF8', '#F59E0B', '#6366F1', '#FFFFFF'], 72);
+      if (soundEnabled) playRarityReveal(loot.soundTier);
+
+      window.setTimeout(() => {
+        setBursting(false);
+        setTaps(0);
+        setRevealed({loot, streakBonus});
+        setLastDropTs(typeof data.lastStarAt === 'number' ? data.lastStarAt : data.drop!.openedAt);
+        if (typeof data.starStreak === 'number') setStreak(data.starStreak);
+        setHistory((prev) => [data.drop!, ...prev.filter((h) => h.id !== data.drop!.id)].slice(0, 20));
+        onNotify?.(`+${totalReward} Coin eklendi`, `${loot.name} ödülü sunucuda hesabına işlendi.`, 'success');
+      }, 360);
+    } catch (err) {
       setBursting(false);
       setTaps(0);
-      setRevealed({loot, streakBonus});
-      setLastDropTs(openNow);
-      setStreak(continuedStreak);
-      saveLastStarDrop(openNow);
-      saveStarStreak(continuedStreak);
-
-      const rec: StarDropRecord = {
-        id: crypto.randomUUID(),
-        rarity: loot.rarity,
-        name: loot.name,
-        coins: loot.coins,
-        streakBonus,
-        openedAt: openNow,
-      };
-      setHistory((prev) => {
-        const next = [rec, ...prev].slice(0, 20);
-        saveStarHistory(next);
-        return next;
-      });
-      onEarnCoins(totalCoins);
-    }, 360);
+      setErrorMsg(err instanceof Error ? err.message : 'Bağlantı hatası oluştu.');
+    } finally {
+      setClaiming(false);
+    }
   };
 
   const totalEarned = useMemo(
@@ -402,12 +507,20 @@ export function StarPopGame({onEarnCoins, soundEnabled}: StarPopGameProps) {
                   Harika, Kapat
                 </button>
               </div>
+            ) : loadingStatus ? (
+              <div className="relative z-10 flex flex-col items-center text-slate-500">
+                <div className="mb-4 flex h-20 w-20 items-center justify-center rounded-full border border-sky-200 bg-sky-50 text-sky-600">
+                  <Orbit className="h-9 w-9 animate-spin" />
+                </div>
+                <p className="text-[13.5px] font-medium">Günlük yıldız durumu kontrol ediliyor...</p>
+              </div>
             ) : canOpen ? (
               <div className="relative z-10 flex flex-col items-center">
                 <button
                   type="button"
                   onClick={handleStarTap}
-                  className="group relative flex h-44 w-44 items-center justify-center rounded-full focus:outline-none"
+                  disabled={claiming}
+                  className="group relative flex h-44 w-44 items-center justify-center rounded-full focus:outline-none disabled:cursor-wait"
                   aria-label="Günlük yıldızı şarj et ve patlat"
                 >
                   {/* Orbiting rings */}
@@ -478,6 +591,11 @@ export function StarPopGame({onEarnCoins, soundEnabled}: StarPopGameProps) {
                   Bugünkü hakkını kullandın. Yarın tekrar gelerek serini koru ve her 3 günde bir
                   ekstra seri bonusu kazan!
                 </p>
+              </div>
+            )}
+            {errorMsg && (
+              <div className="relative z-10 mt-4 max-w-sm rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-[12px] font-medium text-rose-700">
+                {errorMsg}
               </div>
             )}
           </div>

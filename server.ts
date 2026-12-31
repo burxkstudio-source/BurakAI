@@ -11,17 +11,21 @@ import {
   getOrderedCandidates,
   getPoolSnapshot,
   getProviderStatuses,
+  hasAnyConfiguredProvider,
   recordAttempt,
   recordFailure,
   recordSuccess,
   resetPoolStats,
+  type DailyCapMap,
 } from './server/modelPool.ts';
 import {
   generateOpenAiCompatText,
   streamOpenAiCompat,
 } from './server/openaiCompat.ts';
 import {
+  claimStarPopAtomically,
   countAdmins,
+  countRecentBonusAccountsByIp,
   countUsers,
   createSession,
   createUser,
@@ -29,15 +33,20 @@ import {
   deleteSession,
   findUserById,
   findUserByUsername,
+  getProviderDailyUsageCount,
   getStorageMode,
   listIpBans,
   listMessages,
+  listStarHistory,
   listUsers,
   logMessage,
+  refundCoins,
   removeIpBan,
   revokeSessionsForIp,
   revokeSessionsForUser,
   setUserBan,
+  tryConsumeProviderDailyQuota,
+  tryDeductCoins,
   updateUserLogin,
   upsertIpBan,
 } from './server/d1.ts';
@@ -56,9 +65,23 @@ import {
   SESSION_TTL_MS,
   validatePassword,
   validateUsername,
+  verifyCsrfOrigin,
   verifyPassword,
   type AuthResult,
 } from './server/auth.ts';
+import {
+  checkRateLimit,
+  COIN_COSTS,
+  computeServerChatCost,
+  getOpenAiDailyLimit,
+  isAllowedImageMime,
+  isValidIpAddress,
+  rollCosmicLootServer,
+  SIGNUP_BONUS_MAX_PER_IP,
+  SIGNUP_BONUS_WINDOW_MS,
+  STAR_COOLDOWN_MS,
+  STARTING_COINS,
+} from './server/economy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -93,11 +116,45 @@ function getLiveAi(): GoogleGenAI {
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({limit: '16mb'}));
 
-app.use('/api', (_req, res, next) => {
+const largeJsonParser = express.json({limit: '12mb'});
+const defaultJsonParser = express.json({limit: '256kb'});
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+app.use((req, res, next) => {
+  if (
+    req.path === '/api/chat/stream' ||
+    req.path === '/api/chat' ||
+    req.path === '/api/builder/generate' ||
+    req.path === '/api/image/generate'
+  ) {
+    largeJsonParser(req, res, next);
+    return;
+  }
+  if (req.path === '/api/voice/transcribe') {
+    next();
+    return;
+  }
+  defaultJsonParser(req, res, next);
+});
+
+app.use('/api', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-BurakAI-Backend', 'express');
+
+  // Protect cookie-authenticated state-changing requests against cross-site request forgery
+  const method = req.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    if (!verifyCsrfOrigin(req)) {
+      res.status(403).json({error: 'Geçersiz istek kaynağı (CSRF koruması).'});
+      return;
+    }
+  }
   next();
 });
 
@@ -203,6 +260,15 @@ app.get('/api/auth/status', async (req, res) => {
 app.post('/api/auth/register', async (req, res) => {
   try {
     const ip = extractClientIp(req);
+    const rate = checkRateLimit(`register:${ip}`, 8, 15 * 60_000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Çok fazla kayıt denemesi. Lütfen ${rate.retryAfterSec} saniye sonra tekrar deneyin.`,
+      });
+      return;
+    }
+
     const ipBan = await checkActiveIpBan(ip);
     if (ipBan) {
       res.status(403).json({
@@ -215,6 +281,11 @@ app.post('/api/auth/register', async (req, res) => {
 
     const username = normalizeUsername((req.body as {username?: unknown})?.username);
     const password = (req.body as {password?: unknown})?.password;
+    const rawEmail = (req.body as {email?: unknown})?.email;
+    const email =
+      typeof rawEmail === 'string' && rawEmail.trim() && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail.trim())
+        ? rawEmail.trim().slice(0, 120).toLowerCase()
+        : null;
 
     const uErr = validateUsername(username);
     if (uErr) {
@@ -240,14 +311,34 @@ app.post('/api/auth/register', async (req, res) => {
       configuredAdmin || (!hasConfiguredAdminEnv && adminCount === 0) ? 'admin' : 'user';
 
     const now = Date.now();
+    // Anti-abuse: cap starting 15-coin bonus grants per IP within 24h
+    let bonusGranted = true;
+    if (role !== 'admin') {
+      if (ip === 'unknown') {
+        bonusGranted = false;
+      } else {
+        const recentBonusCount = await countRecentBonusAccountsByIp(
+          ip,
+          now - SIGNUP_BONUS_WINDOW_MS
+        );
+        bonusGranted = recentBonusCount < SIGNUP_BONUS_MAX_PER_IP;
+      }
+    }
+
     const userId = crypto.randomUUID();
     const passwordHash = await hashPassword(password as string);
 
     const newUser = {
       id: userId,
       username,
+      email,
       password_hash: passwordHash,
       role,
+      coins: bonusGranted ? STARTING_COINS : 0,
+      last_star_at: null,
+      star_streak: 0,
+      signup_ip: ip,
+      signup_bonus_granted: bonusGranted ? 1 : 0,
       created_at: now,
       last_login_at: now,
       last_ip: ip,
@@ -273,6 +364,7 @@ app.post('/api/auth/register', async (req, res) => {
       ok: true,
       token,
       user: sanitizePublicUser(newUser),
+      signupBonusGranted: bonusGranted,
       storageMode: getStorageMode(),
     });
   } catch (err) {
@@ -284,6 +376,15 @@ app.post('/api/auth/register', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   try {
     const ip = extractClientIp(req);
+    const rate = checkRateLimit(`login:${ip}`, 20, 10 * 60_000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Çok fazla giriş denemesi. Lütfen ${rate.retryAfterSec} saniye sonra tekrar deneyin.`,
+      });
+      return;
+    }
+
     const ipBan = await checkActiveIpBan(ip);
     if (ipBan) {
       res.status(403).json({
@@ -403,6 +504,109 @@ app.post('/api/auth/logout', async (req, res) => {
 });
 
 // =========================================================================
+// STAR POP (SERVER-AUTHORITATIVE DAILY REWARD & STREAK)
+// =========================================================================
+
+app.get('/api/star-pop/status', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const user = req.auth!.user;
+    const history = await listStarHistory(user.id, 20);
+    const serverNow = Date.now();
+    const nextAvailableAt =
+      user.last_star_at !== null ? user.last_star_at + STAR_COOLDOWN_MS : 0;
+
+    res.json({
+      ok: true,
+      coins: user.coins,
+      lastStarAt: user.last_star_at ?? 0,
+      starStreak: user.star_streak,
+      serverNow,
+      nextAvailableAt,
+      canOpen: serverNow >= nextAvailableAt,
+      history: history.map((h) => ({
+        id: h.id,
+        rarity: h.rarity,
+        name: h.name,
+        coins: h.coins,
+        streakBonus: h.streak_bonus,
+        openedAt: h.opened_at,
+      })),
+    });
+  } catch (err) {
+    console.error('[StarPop] status failed:', err);
+    res.status(500).json({error: 'Yıldız durumu alınamadı.'});
+  }
+});
+
+app.post('/api/star-pop', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const user = req.auth!.user;
+    const rate = checkRateLimit(`star:${user.id}`, 10, 60_000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Çok hızlı istek gönderildi. ${rate.retryAfterSec} saniye bekleyin.`,
+      });
+      return;
+    }
+
+    // Strictly ignore any reward amount, rarity, or timestamp sent by the client
+    const loot = rollCosmicLootServer();
+    const now = Date.now();
+    const result = await claimStarPopAtomically({
+      userId: user.id,
+      dropId: crypto.randomUUID(),
+      rarity: loot.rarity,
+      name: loot.name,
+      baseCoins: loot.coins,
+      now,
+    });
+
+    if (!result.ok) {
+      res.status(429).json({
+        error: 'Bugünkü yıldız hakkını zaten kullandın. 24 saat dolunca tekrar dene.',
+        code: 'STAR_COOLDOWN',
+        coins: result.coins,
+        lastStarAt: result.lastStarAt ?? 0,
+        remainingMs: result.remainingMs,
+        serverNow: now,
+      });
+      return;
+    }
+
+    const history = await listStarHistory(user.id, 20);
+    res.json({
+      ok: true,
+      coins: result.coins,
+      lastStarAt: result.lastStarAt,
+      starStreak: result.starStreak,
+      streakBonus: result.streakBonus,
+      totalCoinsAwarded: result.drop.coins + result.streakBonus,
+      serverNow: now,
+      drop: {
+        id: result.drop.id,
+        rarity: result.drop.rarity,
+        name: result.drop.name,
+        coins: result.drop.coins,
+        streakBonus: result.drop.streak_bonus,
+        openedAt: result.drop.opened_at,
+      },
+      history: history.map((h) => ({
+        id: h.id,
+        rarity: h.rarity,
+        name: h.name,
+        coins: h.coins,
+        streakBonus: h.streak_bonus,
+        openedAt: h.opened_at,
+      })),
+    });
+  } catch (err) {
+    console.error('[StarPop] claim failed:', err);
+    res.status(500).json({error: 'Yıldız ödülü işlenemedi.'});
+  }
+});
+
+// =========================================================================
 // ADMIN MODERATION & CLOUDFLARE D1 MANAGEMENT ROUTES
 // =========================================================================
 
@@ -507,6 +711,10 @@ app.post('/api/admin/ban', requireAdmin, async (req: AuthedRequest, res) => {
 
     const cleanIp = typeof rawIp === 'string' ? rawIp.trim() : '';
     if (cleanIp) {
+      if (!isValidIpAddress(cleanIp)) {
+        res.status(400).json({error: 'Geçersiz IP adresi formatı.'});
+        return;
+      }
       await upsertIpBan({
         ip: cleanIp,
         username: targetUser?.username ?? null,
@@ -571,27 +779,42 @@ app.delete('/api/admin/messages/:id', requireAdmin, async (req: AuthedRequest, r
 // MODEL POOL STATUS & RESET
 // =========================================================================
 
-app.get('/api/pool/status', (_req, res) => {
+async function loadDailyCaps(): Promise<DailyCapMap> {
+  const limit = getOpenAiDailyLimit();
+  const usage = await getProviderDailyUsageCount('openai').catch(() => ({
+    used: 0,
+    dayUtc: new Date().toISOString().slice(0, 10),
+  }));
+  return {
+    openai: {used: usage.used, limit, dayUtc: usage.dayUtc},
+  };
+}
+
+app.get('/api/pool/status', async (_req, res) => {
   const providers = getProviderStatuses();
   const storageMode = getStorageMode();
+  const dailyCaps = await loadDailyCaps();
   res.json({
     ok: true,
-    hasApiKey: providers.gemini || providers.groq || providers.openai,
+    hasApiKey: hasAnyConfiguredProvider(providers),
     providers,
+    dailyCaps,
     storageMode,
     d1Source: storageMode === 'd1' ? 'rest' : 'memory',
     backend: 'express',
-    models: getPoolSnapshot(),
+    models: getPoolSnapshot(dailyCaps),
     timestamp: Date.now(),
   });
 });
 
-app.post('/api/pool/reset', requireAuth, (_req, res) => {
+app.post('/api/pool/reset', requireAuth, async (_req, res) => {
   resetPoolStats();
+  const dailyCaps = await loadDailyCaps();
   res.json({
     ok: true,
     providers: getProviderStatuses(),
-    models: getPoolSnapshot(),
+    dailyCaps,
+    models: getPoolSnapshot(dailyCaps),
   });
 });
 
@@ -611,7 +834,7 @@ interface IncomingMessage {
 
 async function handleChatStream(req: AuthedRequest, res: Response) {
   const providers = getProviderStatuses();
-  if (!providers.gemini && !providers.groq && !providers.openai) {
+  if (!hasAnyConfiguredProvider(providers)) {
     res.status(500).json({
       error:
         'Sunucuda tanımlı model API anahtarı bulunamadı. Settings > Secrets panelinden GEMINI_API_KEY, GROQ_API_KEY veya OPENAI_API_KEY ekleyebilirsin.',
@@ -643,15 +866,63 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
   }
 
   const auth = req.auth!;
-  const lastUserMsg = messages[messages.length - 1];
+  const rate = checkRateLimit(`chat:${auth.user.id}`, 30, 60_000);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      error: `Çok sık mesaj gönderildi. Lütfen ${rate.retryAfterSec} saniye bekleyin.`,
+    });
+    return;
+  }
+
+  const safeMessages = messages.slice(-30).map((m) => ({
+    role: (m?.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
+    content: typeof m?.content === 'string' ? m.content.slice(0, 12_000) : '',
+    attachments: Array.isArray(m?.attachments)
+      ? m.attachments
+          .slice(0, 4)
+          .filter((a) => a && typeof a.data === 'string' && typeof a.mimeType === 'string')
+      : undefined,
+  }));
+  const safeSystemInstruction =
+    typeof systemInstruction === 'string' ? systemInstruction.slice(0, 2000) : undefined;
+
+  const lastUserMsg = safeMessages[safeMessages.length - 1];
   const detectedUrls = extractUrls(lastUserMsg?.content || '');
   const useUrlContext = detectedUrls.length > 0;
-  const hasImageAttachment = messages.some(
+  const hasImageAttachment = safeMessages.some(
     (m) =>
       m.role === 'user' &&
       Array.isArray(m.attachments) &&
       m.attachments.some((a) => a?.data && a?.mimeType?.startsWith('image/'))
   );
+
+  // Server-authoritative cost calculation & atomic balance check BEFORE any AI call
+  const cost = computeServerChatCost({
+    preferredOrder,
+    pinnedModelId,
+    strictOrder,
+    useWebSearch,
+    hasImageAttachment,
+  });
+
+  const deduction = await tryDeductCoins(auth.user.id, cost);
+  if (!deduction.ok) {
+    res.status(403).json({
+      error: `Yetersiz kredi! Bu işlem için ${cost} Coin gerekiyor (mevcut: ${deduction.coins.toFixed(1)} Coin). Günlük Yıldız Patlat ile kredi kazanabilirsin.`,
+      code: 'INSUFFICIENT_COINS',
+      coins: deduction.coins,
+      required: cost,
+    });
+    return;
+  }
+  let remainingCoins = deduction.coins;
+  let refunded = false;
+  const safeRefundOnce = async () => {
+    if (refunded) return;
+    refunded = true;
+    remainingCoins = await refundCoins(auth.user.id, cost).catch(() => remainingCoins);
+  };
 
   // Persist user message to Cloudflare D1 (or server-side memory during preview)
   if (lastUserMsg?.role === 'user' && lastUserMsg.content?.trim()) {
@@ -669,7 +940,7 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
   }
 
   // Build Gemini multi-turn input array (capped to last 6 turns to preserve Gemini TPM quota)
-  const recentMessages = messages.slice(-6);
+  const recentMessages = safeMessages.slice(-6);
   const geminiInputSteps = recentMessages.map((msg, idx) => {
     const contentBlocks: Array<Record<string, unknown>> = [];
     const includeBinary = idx >= recentMessages.length - 4;
@@ -703,6 +974,8 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
+    'X-Burak-Remaining-Coins': String(remainingCoins),
+    'Access-Control-Expose-Headers': 'X-Burak-Remaining-Coins',
   });
 
   const sendEvent = (event: string, data: unknown) => {
@@ -721,8 +994,8 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
     requireVision: hasImageAttachment,
     strictOrder: Boolean(strictOrder),
   });
-  const effectiveSystem = systemInstruction?.trim()
-    ? `${DEFAULT_SYSTEM_INSTRUCTION}\n\nEk Kullanıcı Talimatı:\n${systemInstruction.trim()}`
+  const effectiveSystem = safeSystemInstruction?.trim()
+    ? `${DEFAULT_SYSTEM_INSTRUCTION}\n\nEk Kullanıcı Talimatı:\n${safeSystemInstruction.trim()}`
     : DEFAULT_SYSTEM_INSTRUCTION;
 
   let succeeded = false;
@@ -732,6 +1005,32 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
   for (let i = 0; i < candidates.length; i++) {
     if (clientClosed) break;
     const candidate = candidates[i];
+    // Guard paid OpenAI fallback with persistent atomic daily UTC cap BEFORE calling the API
+    if (candidate.provider === 'openai') {
+      const cap = await tryConsumeProviderDailyQuota('openai', getOpenAiDailyLimit()).catch(() => ({
+        allowed: false,
+        used: getOpenAiDailyLimit(),
+        limit: getOpenAiDailyLimit(),
+        dayUtc: new Date().toISOString().slice(0, 10),
+      }));
+      if (!cap.allowed) {
+        lastError = new Error(
+          `OpenAI günlük istek limiti doldu (${cap.used}/${cap.limit}).`
+        );
+        console.warn(`[DailyCap] openai skipped (${cap.used}/${cap.limit} for ${cap.dayUtc})`);
+        if (i < candidates.length - 1) {
+          switchedFrom.push(candidate.label);
+          sendEvent('model_switch', {
+            from: candidate.id,
+            fromLabel: candidate.label,
+            reason: 'Günlük ücretli limit doldu',
+            nextLabel: candidates[i + 1].label,
+          });
+        }
+        continue;
+      }
+    }
+
     const startTime = Date.now();
     recordAttempt(candidate.id);
 
@@ -744,7 +1043,8 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
       totalCandidates: candidates.length,
       switchedFrom: switchedFrom.length > 0 ? switchedFrom : undefined,
       searchEnabled: useWebSearch && candidate.supportsSearch,
-      urlContextEnabled: useUrlContext && candidate.provider === 'gemini',
+      urlContextEnabled: useUrlContext && candidate.provider === 'gemini' && candidate.supportsSearch,
+      coins: remainingCoins,
     });
 
     let emittedAnyText = false;
@@ -758,7 +1058,7 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
         if (useWebSearch && candidate.supportsSearch) {
           tools.push({type: 'google_search'});
         }
-        if (useUrlContext) {
+        if (useUrlContext && candidate.supportsSearch) {
           tools.push({type: 'url_context'});
         }
 
@@ -834,7 +1134,7 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
           provider: candidate.provider,
           model: candidate.id,
           systemInstruction: effectiveSystem,
-          messages,
+          messages: safeMessages,
           includeVision: candidate.supportsVision,
           signal: reqAbort.signal,
         });
@@ -877,7 +1177,8 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
         tier: candidate.tier,
         latencyMs: Date.now() - startTime,
         switchedFrom: switchedFrom.length > 0 ? switchedFrom : undefined,
-        pool: getPoolSnapshot(),
+        pool: getPoolSnapshot(await loadDailyCaps()),
+        coins: remainingCoins,
       });
       succeeded = true;
       break;
@@ -891,7 +1192,8 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
       if (emittedAnyText) {
         sendEvent('error', {
           message: formatFriendlyError(err),
-          pool: getPoolSnapshot(),
+          pool: getPoolSnapshot(await loadDailyCaps()),
+          coins: remainingCoins,
         });
         succeeded = true;
         break;
@@ -911,11 +1213,15 @@ async function handleChatStream(req: AuthedRequest, res: Response) {
     }
   }
 
-  if (!succeeded && !clientClosed) {
-    sendEvent('error', {
-      message: formatFriendlyError(lastError),
-      pool: getPoolSnapshot(),
-    });
+  if (!succeeded) {
+    await safeRefundOnce();
+    if (!clientClosed) {
+      sendEvent('error', {
+        message: formatFriendlyError(lastError),
+        pool: getPoolSnapshot(await loadDailyCaps()),
+        coins: remainingCoins,
+      });
+    }
   }
 
   if (!res.writableEnded) {
@@ -935,7 +1241,7 @@ app.all('/api/chat/stream', (req, res) => {
 // Web Oluşturucu: Gemini + Groq + OpenAI Pool
 app.post('/api/builder/generate', requireAuth, async (req: AuthedRequest, res) => {
   const providers = getProviderStatuses();
-  if (!providers.gemini && !providers.groq && !providers.openai) {
+  if (!hasAnyConfiguredProvider(providers)) {
     res.status(500).json({
       error: 'Sunucuda tanımlı model API anahtarı yok. Settings > Secrets panelinden anahtar ekleyin.',
     });
@@ -953,6 +1259,28 @@ app.post('/api/builder/generate', requireAuth, async (req: AuthedRequest, res) =
     return;
   }
 
+  const auth = req.auth!;
+  const rate = checkRateLimit(`builder:${auth.user.id}`, 10, 60_000);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      error: `Çok sık web sitesi üretimi isteği. Lütfen ${rate.retryAfterSec} saniye bekleyin.`,
+    });
+    return;
+  }
+
+  const deduction = await tryDeductCoins(auth.user.id, COIN_COSTS.builder);
+  if (!deduction.ok) {
+    res.status(403).json({
+      error: `Yetersiz kredi! Web Oluşturucu için ${COIN_COSTS.builder} Coin gerekiyor (mevcut: ${deduction.coins.toFixed(1)} Coin).`,
+      code: 'INSUFFICIENT_COINS',
+      coins: deduction.coins,
+      required: COIN_COSTS.builder,
+    });
+    return;
+  }
+  const safePrompt = prompt.trim().slice(0, 4000);
+
   const builderSystem = `Sen dünya standartlarında bir kıdemli frontend tasarımcısı ve yazılım mühendisisin.
 Görevin, kullanıcının isteğine göre TEK DOSYALIK, eksiksiz, responsive, çarpıcı ve hatasız bir HTML5 web sayfası üretmek.
 Kurallar:
@@ -964,27 +1292,50 @@ Kurallar:
 - Harici bozulabilecek kırık görsel URL'leri kullanma.`;
 
   const userInput = currentHtml?.trim()
-    ? `Mevcut HTML kodunu şu kullanıcı talimatına göre geliştir ve eksiksiz güncel HTML'i döndür:\n\nTalimat: ${prompt.trim()}\n\nMevcut HTML:\n${currentHtml.slice(0, 32000)}`
-    : `Şu web sitesini sıfırdan tasarla ve kodla:\n\n${prompt.trim()}`;
+    ? `Mevcut HTML kodunu şu kullanıcı talimatına göre geliştir ve eksiksiz güncel HTML'i döndür:\n\nTalimat: ${safePrompt}\n\nMevcut HTML:\n${currentHtml.slice(0, 32000)}`
+    : `Şu web sitesini sıfırdan tasarla ve kodla:\n\n${safePrompt}`;
 
   const candidates = getOrderedCandidates(preferredOrder, null, true);
   let lastError: unknown = null;
 
   for (const candidate of candidates) {
+    if (candidate.provider === 'openai') {
+      const cap = await tryConsumeProviderDailyQuota('openai', getOpenAiDailyLimit()).catch(() => ({
+        allowed: false,
+        used: getOpenAiDailyLimit(),
+        limit: getOpenAiDailyLimit(),
+        dayUtc: new Date().toISOString().slice(0, 10),
+      }));
+      if (!cap.allowed) {
+        lastError = new Error(
+          `OpenAI günlük istek limiti doldu (${cap.used}/${cap.limit}).`
+        );
+        console.warn(`[DailyCap] builder openai skipped (${cap.used}/${cap.limit} for ${cap.dayUtc})`);
+        continue;
+      }
+    }
+
     const startTime = Date.now();
     recordAttempt(candidate.id);
     try {
       let html = '';
       if (candidate.provider === 'gemini') {
-        const interaction = await getAi().interactions.create({
+        const builderPayload: Record<string, unknown> = {
           model: candidate.id,
           input: userInput,
           system_instruction: builderSystem,
-          generation_config: {
-            thinking_level: candidate.defaultThinkingLevel ?? 'low',
-          },
+          stream: false,
           store: false,
-        });
+        };
+        if (candidate.defaultThinkingLevel) {
+          builderPayload.generation_config = {
+            thinking_level: candidate.defaultThinkingLevel,
+          };
+        }
+        const ai = getAi();
+        const interaction = (await ai.interactions.create(
+          builderPayload as unknown as Parameters<typeof ai.interactions.create>[0]
+        )) as {output_text?: string};
         html = (interaction.output_text ?? '').trim();
       } else {
         html = await generateOpenAiCompatText({
@@ -996,6 +1347,7 @@ Kurallar:
       }
 
       html = html.replace(/^```(?:html)?\s*/i, '').replace(/\s*```$/i, '').trim();
+      if (!html) throw new Error('Model boş yanıt döndürdü');
       if (!html.toLowerCase().includes('<html') && !html.toLowerCase().includes('<!doctype')) {
         html = `<!doctype html>\n<html lang="tr">\n<head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width,initial-scale=1.0" /><script src="https://cdn.tailwindcss.com"></script></head>\n<body>\n${html}\n</body>\n</html>`;
       }
@@ -1008,7 +1360,8 @@ Kurallar:
         label: candidate.label,
         provider: candidate.provider,
         latencyMs: Date.now() - startTime,
-        pool: getPoolSnapshot(),
+        coins: deduction.coins,
+        pool: getPoolSnapshot(await loadDailyCaps()),
       });
       return;
     } catch (err) {
@@ -1018,9 +1371,13 @@ Kurallar:
     }
   }
 
+  const refundedCoins = await refundCoins(auth.user.id, COIN_COSTS.builder).catch(
+    () => deduction.coins
+  );
   res.status(502).json({
     error: formatFriendlyError(lastError),
-    pool: getPoolSnapshot(),
+    coins: refundedCoins,
+    pool: getPoolSnapshot(await loadDailyCaps()),
   });
 });
 
@@ -1048,7 +1405,13 @@ function sendBinaryImage(
   res: Response,
   buffer: Buffer,
   mimeType: string,
-  meta: {model: string; modelLabel: string; aspectRatio: string; switchedFrom?: string}
+  meta: {
+    model: string;
+    modelLabel: string;
+    aspectRatio: string;
+    switchedFrom?: string;
+    remainingCoins?: number;
+  }
 ) {
   res.status(200);
   res.setHeader('Content-Type', mimeType);
@@ -1056,12 +1419,15 @@ function sendBinaryImage(
   res.setHeader('X-Burak-Image-Model', meta.model);
   res.setHeader('X-Burak-Image-Model-Label', encodeURIComponent(meta.modelLabel));
   res.setHeader('X-Burak-Aspect-Ratio', meta.aspectRatio);
+  if (typeof meta.remainingCoins === 'number') {
+    res.setHeader('X-Burak-Remaining-Coins', String(meta.remainingCoins));
+  }
   if (meta.switchedFrom) {
     res.setHeader('X-Burak-Switched-From', encodeURIComponent(meta.switchedFrom));
   }
   res.setHeader(
     'Access-Control-Expose-Headers',
-    'X-Burak-Image-Model, X-Burak-Image-Model-Label, X-Burak-Aspect-Ratio, X-Burak-Switched-From'
+    'X-Burak-Image-Model, X-Burak-Image-Model-Label, X-Burak-Aspect-Ratio, X-Burak-Switched-From, X-Burak-Remaining-Coins'
   );
   res.send(buffer);
 }
@@ -1196,15 +1562,56 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
     return;
   }
 
+  const auth = req.auth!;
+  const rate = checkRateLimit(`image:${auth.user.id}`, 8, 60_000);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+    res.status(429).json({
+      error: `Çok sık görsel üretimi isteği. Lütfen ${rate.retryAfterSec} saniye bekleyin.`,
+    });
+    return;
+  }
+
+  const hasSourceImage = Boolean(sourceImage?.data && sourceImage?.mimeType);
+  if (hasSourceImage) {
+    if (!isAllowedImageMime(sourceImage!.mimeType)) {
+      res.status(400).json({error: 'Desteklenmeyen kaynak görsel türü (JPEG, PNG veya WEBP olmalı).'});
+      return;
+    }
+    if (cleanBase64Data(sourceImage!.data).length > 5_600_000) {
+      res.status(400).json({error: 'Kaynak görsel boyutu çok büyük (maks. 4 MB).'});
+      return;
+    }
+  }
+
   const allowedRatios = new Set(['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']);
   const safeRatio = allowedRatios.has(aspectRatio) ? aspectRatio : '1:1';
-  const finalPrompt = stylePreset?.trim()
-    ? `${prompt.trim()}. Style: ${stylePreset.trim()}. High quality, crisp details, professional composition.`
-    : prompt.trim();
+  const safePrompt = prompt.trim().slice(0, 2000);
+  const safeStyle = stylePreset?.trim().slice(0, 400);
+  const finalPrompt = safeStyle
+    ? `${safePrompt}. Style: ${safeStyle}. High quality, crisp details, professional composition.`
+    : safePrompt;
+
+  // Atomic server-side balance check & deduction BEFORE any image API call
+  const deduction = await tryDeductCoins(auth.user.id, COIN_COSTS.image);
+  if (!deduction.ok) {
+    res.status(403).json({
+      error: `Yetersiz kredi! Görsel üretimi için ${COIN_COSTS.image} Coin gerekiyor (mevcut: ${deduction.coins.toFixed(1)} Coin).`,
+      code: 'INSUFFICIENT_COINS',
+      coins: deduction.coins,
+      required: COIN_COSTS.image,
+    });
+    return;
+  }
+  const refundAndFail = async (status: number, errorMessage: string) => {
+    const refundedCoins = await refundCoins(auth.user.id, COIN_COSTS.image).catch(
+      () => deduction.coins
+    );
+    res.status(status).json({error: errorMessage, coins: refundedCoins});
+  };
 
   const wantsGemini =
     model === 'gemini-3.1-flash-lite-image' || model === 'gemini-nano-banana-3';
-  const hasSourceImage = Boolean(sourceImage?.data && sourceImage?.mimeType);
   const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
   const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
   let geminiFailReason: string | undefined;
@@ -1218,7 +1625,7 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
             {
               type: 'image' as const,
               data: cleanBase64Data(sourceImage!.data),
-              mime_type: sourceImage!.mimeType,
+              mime_type: sourceImage!.mimeType === 'image/jpg' ? 'image/jpeg' : sourceImage!.mimeType,
             },
             {type: 'text' as const, text: finalPrompt},
           ]
@@ -1242,6 +1649,7 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
               ? 'Nano Banana 3 · Gemini'
               : 'Flash Lite · Gemini',
           aspectRatio: safeRatio,
+          remainingCoins: deduction.coins,
         });
         return;
       } catch (err) {
@@ -1251,20 +1659,20 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
             ? 'Gemini (ücretli/Pro kota)'
             : 'Gemini Görsel';
         if (wantsGemini && !hasSourceImage) {
-          res.status(info.status === 429 || info.status === 403 ? info.status : 502).json({
-            error:
-              info.isRateLimit || info.isAuthError
-                ? 'Gemini görsel modelleri yalnızca ücretli/Pro API anahtarında çalışır. Otomatik (FLUX.1 Schnell → Pollinations) motorunu seçebilirsin.'
-                : `Görsel üretilemedi: ${info.message.slice(0, 180)}`,
-          });
+          await refundAndFail(
+            info.status === 429 || info.status === 403 ? info.status : 502,
+            info.isRateLimit || info.isAuthError
+              ? 'Gemini görsel modelleri yalnızca ücretli/Pro API anahtarında çalışır. Otomatik (FLUX.1 Schnell → Pollinations) motorunu seçebilirsin.'
+              : `Görsel üretilemedi: ${info.message.slice(0, 180)}`
+          );
           return;
         }
       }
     } else if (wantsGemini && !hasSourceImage) {
-      res.status(400).json({
-        error:
-          'Gemini Görsel modeli için ücretli/Pro GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.',
-      });
+      await refundAndFail(
+        400,
+        'Gemini Görsel modeli için ücretli/Pro GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.'
+      );
       return;
     } else {
       geminiFailReason = 'Gemini anahtarı yok';
@@ -1285,23 +1693,25 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
             modelLabel: 'SD v1.5 Img2Img · Cloudflare',
             aspectRatio: safeRatio,
             switchedFrom: geminiFailReason,
+            remainingCoins: deduction.coins,
           });
           return;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const isAccessDenied = msg.includes('403') || msg.toLowerCase().includes('not allowed');
-          res.status(isAccessDenied ? 403 : 502).json({
-            error: isAccessDenied
+          await refundAndFail(
+            isAccessDenied ? 403 : 502,
+            isAccessDenied
               ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
-              : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
-          });
+              : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`
+          );
           return;
         }
       }
-      res.status(429).json({
-        error:
-          'Referans görsel düzenleme ücretsiz Gemini anahtarında kapalıdır; ücretli/Pro GEMINI_API_KEY veya Cloudflare Workers AI (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN) gerekiyor.',
-      });
+      await refundAndFail(
+        429,
+        'Referans görsel düzenleme ücretsiz Gemini anahtarında kapalıdır; ücretli/Pro GEMINI_API_KEY veya Cloudflare Workers AI (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN) gerekiyor.'
+      );
       return;
     }
   }
@@ -1318,6 +1728,7 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
           model: 'flux-1-schnell',
           modelLabel: 'FLUX.1 Schnell · Cloudflare',
           aspectRatio: safeRatio,
+          remainingCoins: deduction.coins,
         });
         return;
       } catch (err) {
@@ -1337,13 +1748,12 @@ app.post('/api/image/generate', requireAuth, async (req: AuthedRequest, res) => 
       modelLabel: 'Pollinations.ai',
       aspectRatio: safeRatio,
       switchedFrom,
+      remainingCoins: deduction.coins,
     });
   } catch (err) {
     const primaryMsg = lastError instanceof Error ? `${lastError.message} · ` : '';
     const fallbackMsg = err instanceof Error ? err.message : String(err);
-    res.status(502).json({
-      error: `Görsel üretilemedi: ${primaryMsg}${fallbackMsg}`.slice(0, 220),
-    });
+    await refundAndFail(502, `Görsel üretilemedi: ${primaryMsg}${fallbackMsg}`.slice(0, 220));
   }
 });
 
@@ -1353,6 +1763,15 @@ app.post(
   requireAuth,
   express.raw({type: ['audio/*', 'application/octet-stream'], limit: '10mb'}),
   async (req: AuthedRequest, res) => {
+    const rate = checkRateLimit(`voice:${req.auth!.user.id}`, 20, 60_000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Çok sık ses çözümleme isteği. Lütfen ${rate.retryAfterSec} saniye bekleyin.`,
+      });
+      return;
+    }
+
     const groqKey = process.env.GROQ_API_KEY?.trim();
     if (!groqKey) {
       res.status(503).json({
@@ -1464,6 +1883,14 @@ app.all('/api/voice/transcribe', (req, res) => {
   res.setHeader('Allow', 'POST, OPTIONS');
   res.status(405).json({error: `/api/voice/transcribe yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
 });
+app.all('/api/star-pop/status', (req, res) => {
+  res.setHeader('Allow', 'GET, OPTIONS');
+  res.status(405).json({error: `/api/star-pop/status yalnızca GET isteklerini kabul eder (gelen: ${req.method}).`});
+});
+app.all('/api/star-pop', (req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS');
+  res.status(405).json({error: `/api/star-pop yalnızca POST isteklerini kabul eder (gelen: ${req.method}).`});
+});
 app.all('/api/*', (req, res) => {
   res.status(404).json({error: `API uç noktası bulunamadı: ${req.method} ${req.path}`});
 });
@@ -1475,6 +1902,26 @@ const wss = new WebSocketServer({noServer: true});
 server.on('upgrade', (request, socket, head) => {
   const pathname = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`).pathname;
   if (pathname === '/live') {
+    // Reject cross-origin WebSocket upgrades (CSWSH protection)
+    const originHeader = typeof request.headers.origin === 'string' ? request.headers.origin.trim() : '';
+    if (originHeader) {
+      try {
+        const originHost = new URL(originHeader).host.toLowerCase();
+        const reqHost = String(request.headers['x-forwarded-host'] || request.headers.host || '')
+          .split(',')[0]
+          .trim()
+          .toLowerCase();
+        if (!reqHost || originHost !== reqHost) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } catch {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit('connection', ws, request);
     });
@@ -1483,9 +1930,10 @@ server.on('upgrade', (request, socket, head) => {
 
 wss.on('connection', async (clientWs, request) => {
   const reqUrl = new URL(request.url || '/live', `http://${request.headers.host || 'localhost'}`);
-  const token =
-    reqUrl.searchParams.get('token') ||
-    extractBearerToken({headers: request.headers as Record<string, string | string[] | undefined>});
+  // Prefer HttpOnly session cookie or Authorization header; avoid raw tokens in query string logs
+  const token = extractBearerToken({
+    headers: request.headers as Record<string, string | string[] | undefined>,
+  });
   const forwarded = request.headers['x-forwarded-for'];
   const cfIp = request.headers['cf-connecting-ip'];
   const ip =
@@ -1505,6 +1953,20 @@ wss.on('connection', async (clientWs, request) => {
 
   if (!process.env.GEMINI_API_KEY) {
     clientWs.send(JSON.stringify({error: 'GEMINI_API_KEY eksik.'}));
+    clientWs.close();
+    return;
+  }
+
+  // Server-side atomic credit check before opening Gemini Live API session
+  const deduction = await tryDeductCoins(authCheck.auth.user.id, COIN_COSTS.voice);
+  if (!deduction.ok) {
+    clientWs.send(
+      JSON.stringify({
+        error: `Yetersiz kredi! Canlı sesli sohbet için ${COIN_COSTS.voice} Coin gerekiyor (mevcut: ${deduction.coins.toFixed(1)} Coin).`,
+        insufficientCoins: true,
+        coins: deduction.coins,
+      })
+    );
     clientWs.close();
     return;
   }
@@ -1570,12 +2032,15 @@ wss.on('connection', async (clientWs, request) => {
     });
 
     if (clientWs.readyState === 1) {
-      clientWs.send(JSON.stringify({ready: true, voiceName}));
+      clientWs.send(JSON.stringify({ready: true, voiceName, coins: deduction.coins}));
     }
   } catch (err) {
+    const refundedCoins = await refundCoins(authCheck.auth.user.id, COIN_COSTS.voice).catch(
+      () => deduction.coins
+    );
     const msg = err instanceof Error ? err.message : String(err);
     if (clientWs.readyState === 1) {
-      clientWs.send(JSON.stringify({error: msg}));
+      clientWs.send(JSON.stringify({error: msg, coins: refundedCoins}));
       clientWs.close();
     }
     return;

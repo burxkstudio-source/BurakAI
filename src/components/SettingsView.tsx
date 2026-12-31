@@ -12,7 +12,13 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import type {AppSettings, Conversation, PoolModelSnapshot, UserProfile} from '../types';
+import type {
+  AppSettings,
+  Conversation,
+  PoolModelSnapshot,
+  ProviderStatuses,
+  UserProfile,
+} from '../types';
 import {clearAllLocalData} from '../lib/storage';
 
 interface SettingsViewProps {
@@ -28,7 +34,7 @@ interface SettingsViewProps {
   onOpenStarGame: () => void;
   onResetAllData: () => void;
   onReplaySplash: () => void;
-  providers?: {gemini: boolean; groq: boolean; openai: boolean};
+  providers?: ProviderStatuses;
   storageMode?: 'd1' | 'memory';
 }
 
@@ -167,8 +173,11 @@ export function SettingsView({
                   <div className="flex flex-wrap items-center gap-4 font-semibold">
                     {(
                       [
-                        {label: 'Gemini', ok: providers.gemini},
+                        {label: 'Gemini / Gemma', ok: providers.gemini},
                         {label: 'Groq', ok: providers.groq},
+                        {label: 'Cloudflare AI', ok: providers.cloudflare},
+                        {label: 'Cerebras', ok: providers.cerebras},
+                        {label: 'OpenRouter', ok: providers.openrouter},
                         {label: 'OpenAI', ok: providers.openai},
                       ] as const
                     ).map((p) => (
@@ -183,7 +192,7 @@ export function SettingsView({
                             p.ok ? 'bg-emerald-500' : 'bg-slate-300'
                           }`}
                         />
-                        {p.label}: {p.ok ? 'Aktif' : 'Anahtar Eklenmedi'}
+                        {p.label}: {p.ok ? 'Aktif' : 'Anahtar Yok'}
                       </span>
                     ))}
                   </div>
@@ -222,6 +231,17 @@ export function SettingsView({
                           <span>İstek: {m.stats.requests}</span>
                           <span>Başarı: {m.stats.successes}</span>
                           <span>429 Geçiş: {m.stats.rateLimits}</span>
+                          {typeof m.dailyLimit === 'number' && (
+                            <span
+                              className={
+                                (m.dailyUsed ?? 0) >= m.dailyLimit
+                                  ? 'font-bold text-rose-600'
+                                  : 'text-slate-600'
+                              }
+                            >
+                              Günlük: {m.dailyUsed ?? 0}/{m.dailyLimit}
+                            </span>
+                          )}
                           {m.stats.lastLatencyMs !== null && (
                             <span>Hız: {(m.stats.lastLatencyMs / 1000).toFixed(1)}s</span>
                           )}
@@ -234,25 +254,31 @@ export function SettingsView({
                         className={`inline-flex items-center gap-1.5 text-[12px] font-semibold ${
                           m.stats.status === 'unconfigured'
                             ? 'text-slate-400'
-                            : m.stats.status === 'cooldown'
-                              ? 'text-amber-600'
-                              : 'text-emerald-600'
+                            : m.stats.status === 'daily_cap'
+                              ? 'text-rose-600'
+                              : m.stats.status === 'cooldown'
+                                ? 'text-amber-600'
+                                : 'text-emerald-600'
                         }`}
                       >
                         <span
                           className={`status-dot ${
                             m.stats.status === 'unconfigured'
                               ? 'bg-slate-300'
-                              : m.stats.status === 'cooldown'
-                                ? 'bg-amber-500'
-                                : 'bg-emerald-500'
+                              : m.stats.status === 'daily_cap'
+                                ? 'bg-rose-500'
+                                : m.stats.status === 'cooldown'
+                                  ? 'bg-amber-500'
+                                  : 'bg-emerald-500'
                           }`}
                         />
                         {m.stats.status === 'unconfigured'
                           ? 'Anahtar Yok'
-                          : m.stats.status === 'cooldown'
-                            ? `Beklemede (${m.stats.remainingCooldownSec}s)`
-                            : 'Hazır'}
+                          : m.stats.status === 'daily_cap'
+                            ? 'Günlük Limit Doldu'
+                            : m.stats.status === 'cooldown'
+                              ? `Beklemede (${m.stats.remainingCooldownSec}s)`
+                              : 'Hazır'}
                       </span>
                       <div className="flex items-center gap-1">
                         <button
@@ -455,7 +481,8 @@ export function SettingsView({
               <div>
                 <h3 className="font-display text-base font-bold text-slate-900">Veri Yönetimi</h3>
                 <p className="text-[12px] text-slate-500">
-                  Sohbetlerini JSON olarak dışa aktar veya yerel verileri temizle.
+                  Sohbetlerini JSON olarak dışa aktar veya yerel tercihleri temizle. Coin bakiyen
+                  sunucuda güvenle korunur.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">

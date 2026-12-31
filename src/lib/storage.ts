@@ -1,22 +1,22 @@
 import type {
   AppSettings,
-  AuthUser,
   Conversation,
   GeneratedImageItem,
   SavedWebProject,
-  StarDropRecord,
   UserProfile,
 } from '../types';
-import {DEFAULT_PROFILE, DEFAULT_SETTINGS, STARTING_COINS} from '../types';
+import {DEFAULT_PROFILE, DEFAULT_SETTINGS} from '../types';
 
-const AUTH_SESSION_KEY = 'burakai_v3_auth_session';
+const LEGACY_KEYS = [
+  'burakai_v3_auth_session',
+  'burakai_v3_coins',
+  'burakai_v3_last_star_drop',
+  'burakai_v3_star_history',
+  'burakai_v3_star_streak',
+];
 
 const KEYS = {
   conversations: 'burakai_v2_conversations',
-  coins: 'burakai_v3_coins',
-  lastStarDrop: 'burakai_v3_last_star_drop',
-  starHistory: 'burakai_v3_star_history',
-  starStreak: 'burakai_v3_star_streak',
   dailyBonus: 'burakai_v2_daily_bonus_ts',
   settings: 'burakai_v2_settings',
   profile: 'burakai_v2_profile',
@@ -62,37 +62,14 @@ export function saveConversations(items: Conversation[]) {
   safeWrite(KEYS.conversations, compact);
 }
 
-export function loadCoins(): number {
-  const val = safeRead<number>(KEYS.coins, STARTING_COINS);
-  return Number.isFinite(val) && val >= 0 ? val : STARTING_COINS;
-}
-
-export function saveCoins(coins: number) {
-  safeWrite(KEYS.coins, Math.max(0, Math.round(coins * 10) / 10));
-}
-
-export function loadLastStarDrop(): number {
-  return safeRead<number>(KEYS.lastStarDrop, 0);
-}
-
-export function saveLastStarDrop(ts: number) {
-  safeWrite(KEYS.lastStarDrop, ts);
-}
-
-export function loadStarHistory(): StarDropRecord[] {
-  return safeRead<StarDropRecord[]>(KEYS.starHistory, []);
-}
-
-export function saveStarHistory(records: StarDropRecord[]) {
-  safeWrite(KEYS.starHistory, records.slice(0, 20));
-}
-
-export function loadStarStreak(): number {
-  return safeRead<number>(KEYS.starStreak, 0);
-}
-
-export function saveStarStreak(streak: number) {
-  safeWrite(KEYS.starStreak, streak);
+export function purgeLegacyKeys() {
+  for (const key of LEGACY_KEYS) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // ignore storage errors
+    }
+  }
 }
 
 export function loadLastDailyBonus(): number {
@@ -109,12 +86,13 @@ export function loadSettings(): AppSettings {
   const savedOrder = Array.isArray(stored.preferredModelOrder)
     ? stored.preferredModelOrder.filter((id) => allowedIds.has(id))
     : [];
-  const isLegacyGeminiFirst =
+  const isLegacyOrder =
     Array.isArray(stored.preferredModelOrder) &&
     (stored.preferredModelOrder[0] === 'gemini-helium' ||
-      stored.preferredModelOrder[0] === 'gemini-4-hydrogen');
+      stored.preferredModelOrder[0] === 'gemini-4-hydrogen' ||
+      stored.preferredModelOrder[0] === 'qwen/qwen3.8-27b');
 
-  const mergedOrder = isLegacyGeminiFirst
+  const mergedOrder = isLegacyOrder
     ? [...DEFAULT_SETTINGS.preferredModelOrder]
     : [
         ...savedOrder,
@@ -168,31 +146,8 @@ export function saveWebProjects(items: SavedWebProject[]) {
   safeWrite(KEYS.webProjects, items.slice(0, 12));
 }
 
-export function loadAuthSession(): {token: string; user: AuthUser} | null {
-  const raw = safeRead<{token?: unknown; user?: unknown} | null>(AUTH_SESSION_KEY, null);
-  if (
-    raw &&
-    typeof raw.token === 'string' &&
-    raw.token.length > 0 &&
-    raw.user &&
-    typeof raw.user === 'object' &&
-    typeof (raw.user as AuthUser).id === 'string'
-  ) {
-    return {token: raw.token, user: raw.user as AuthUser};
-  }
-  return null;
-}
-
-export function saveAuthSession(token: string, user: AuthUser) {
-  safeWrite(AUTH_SESSION_KEY, {token, user, savedAt: Date.now()});
-}
-
 export function clearAuthSession() {
-  try {
-    localStorage.removeItem(AUTH_SESSION_KEY);
-  } catch {
-    // ignore
-  }
+  purgeLegacyKeys();
 }
 
 export function clearAllLocalData() {

@@ -14,33 +14,44 @@ export interface ModelModeConfig {
 
 export const DEEP_MODEL_IDS = ['gemini-helium', 'gemini-4-hydrogen'] as const;
 
-// Strictly Groq-only default orders so Gemini Helium / Hydrogen quota is never spent automatically
-export const GROQ_STANDARD_ORDER = [
+// Standart: Gemma 4 31B IT + Gemini 3.5 Flash Lite primary, Groq + Workers AI + optional fallbacks
+export const STANDARD_MODEL_ORDER = [
+  'gemma-4-31b-it',
+  'gemini-3.5-flash-lite',
+  'gemma-4-26b-a4b-it',
   'qwen/qwen3.8-27b',
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
   'allam-2-7b',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  'qwen-3-32b',
+  'openrouter/free',
+  'gpt-4o-mini',
+  'gpt-4.1-mini',
 ];
 
-export const GROQ_FAST_ORDER = [
+// Ultra Hızlı: Gemma 4 26B MoE + fast Groq models
+export const FAST_MODEL_ORDER = [
+  'gemma-4-26b-a4b-it',
   'allam-2-7b',
   'openai/gpt-oss-20b',
   'qwen/qwen3.8-27b',
-  'openai/gpt-oss-120b',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  'qwen-3-32b',
 ];
 
-// Only used when the user explicitly drags the slider left into Derin Düşünme
+// Derin Düşünme: Gemini Helium & Hydrogen reserved strictly for deep mode / Web Builder
 export const DEEP_MODEL_ORDER = [
   'gemini-helium',
   'gemini-4-hydrogen',
+  'gemma-4-31b-it',
+  'gemini-3.5-flash-lite',
   'qwen/qwen3.8-27b',
   'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
-  'allam-2-7b',
 ];
 
-export const STANDARD_MODEL_ORDER = GROQ_STANDARD_ORDER;
-export const FAST_MODEL_ORDER = GROQ_FAST_ORDER;
+export const GROQ_STANDARD_ORDER = STANDARD_MODEL_ORDER;
+export const GROQ_FAST_ORDER = FAST_MODEL_ORDER;
 
 export function resolveModelMode(rawValue: number): ModelModeConfig {
   const value = Math.max(0, Math.min(100, Number.isFinite(rawValue) ? rawValue : 50));
@@ -66,12 +77,12 @@ export function resolveModelMode(rawValue: number): ModelModeConfig {
       zone: 'fast',
       label: isMax ? 'MAX Hız' : 'Ultra Hızlı',
       shortLabel: isMax ? 'MAX Hız' : 'Hızlı',
-      description: 'Basit işler · Sadece hızlı Groq (ALLaM & OSS-20B)',
+      description: 'Anında yanıt · Gemma 4 26B MoE & hızlı Groq',
       coinCost: 0.5,
       isMax,
       maxLabel: isMax ? 'MAX HIZ AKTİF' : null,
       preferredOrder: FAST_MODEL_ORDER,
-      strictOrder: true,
+      strictOrder: false,
     };
   }
 
@@ -79,11 +90,11 @@ export function resolveModelMode(rawValue: number): ModelModeConfig {
     zone: 'standard',
     label: 'Standart',
     shortLabel: 'Standart',
-    description: 'Günlük sohbet & kod · Sadece Groq (Qwen 27B & OSS-120B)',
-    coinCost: 1,
+    description: 'Geniş kota · Gemma 4 31B & Flash Lite (Groq yedekli)',
+    coinCost: 0.5,
     isMax: false,
     maxLabel: null,
     preferredOrder: STANDARD_MODEL_ORDER,
-    strictOrder: true,
+    strictOrder: false,
   };
 }

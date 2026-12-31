@@ -296,11 +296,47 @@ export async function authenticateToken(
   return {ok: true, auth: {user, tokenHash, ip}};
 }
 
+export function hasBearerHeader(req: Pick<Request, 'headers'>): boolean {
+  const auth = req.headers.authorization;
+  return typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ') && auth.slice(7).trim().length > 0;
+}
+
+export function verifyCsrfOrigin(req: Pick<Request, 'headers'>): boolean {
+  // Requests explicitly authenticated via Authorization Bearer header are immune to cookie CSRF
+  if (hasBearerHeader(req)) return true;
+  // Only enforce on requests that carry a session cookie
+  const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
+  if (!cookieHeader.includes(`${SESSION_COOKIE_NAME}=`)) return true;
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const secFetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'].toLowerCase() : '';
+  if (secFetchSite === 'cross-site') return false;
+
+  if (!originHeader) {
+    // Allow non-browser same-origin clients that omit Origin, unless explicitly cross-site
+    return secFetchSite !== 'cross-site';
+  }
+
+  try {
+    const originHost = new URL(originHeader).host.toLowerCase();
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    if (!rawHost) return false;
+    return originHost === rawHost;
+  } catch {
+    return false;
+  }
+}
+
 export function sanitizePublicUser(user: DbUser) {
   return {
     id: user.id,
     username: user.username,
+    email: user.email ?? null,
     role: user.role,
+    coins: user.coins,
+    lastStarAt: user.last_star_at,
+    starStreak: user.star_streak,
+    signupBonusGranted: user.signup_bonus_granted === 1,
     createdAt: user.created_at,
     lastLoginAt: user.last_login_at,
     lastIp: user.last_ip,

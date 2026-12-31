@@ -74,7 +74,7 @@ interface ImageStudioProps {
   seedPrompt?: string;
   onConsumeSeedPrompt: () => void;
   coins: number;
-  onSpendCoins: (amount: number) => boolean;
+  onBalanceChange: (coins: number) => void;
   authToken: string;
   onBanned: (ban: BanInfo) => void;
   onUnauthorized: () => void;
@@ -95,7 +95,7 @@ export function ImageStudio({
   seedPrompt,
   onConsumeSeedPrompt,
   coins,
-  onSpendCoins,
+  onBalanceChange,
   authToken,
   onBanned,
   onUnauthorized,
@@ -228,8 +228,12 @@ export function ImageStudio({
         const headerLabel = decodeHeaderValue(res.headers.get('X-Burak-Image-Model-Label'));
         const headerRatio = decodeHeaderValue(res.headers.get('X-Burak-Aspect-Ratio'));
         const headerSwitched = decodeHeaderValue(res.headers.get('X-Burak-Switched-From'));
+        const headerCoinsRaw = res.headers.get('X-Burak-Remaining-Coins');
+        const headerCoins = headerCoinsRaw !== null ? Number(headerCoinsRaw) : NaN;
+        if (Number.isFinite(headerCoins) && headerCoins >= 0) {
+          onBalanceChange(headerCoins);
+        }
 
-        onSpendCoins(COIN_COSTS.image);
         const item: GeneratedImageItem = {
           id,
           prompt: prompt.trim(),
@@ -260,6 +264,8 @@ export function ImageStudio({
         ok?: boolean;
         imageUrl?: string;
         error?: string;
+        coins?: number;
+        code?: string;
         model?: string;
         modelLabel?: string;
         switchedFrom?: string;
@@ -267,6 +273,9 @@ export function ImageStudio({
         banned?: boolean;
         ban?: BanInfo;
       };
+      if (typeof data.coins === 'number' && Number.isFinite(data.coins)) {
+        onBalanceChange(data.coins);
+      }
       if (res.status === 403 && data.banned && data.ban) {
         onBanned(data.ban);
         return;
@@ -279,7 +288,6 @@ export function ImageStudio({
         throw new Error(data.error || 'Görsel oluşturulamadı.');
       }
 
-      onSpendCoins(COIN_COSTS.image);
       const item: GeneratedImageItem = {
         id: crypto.randomUUID(),
         prompt: prompt.trim(),

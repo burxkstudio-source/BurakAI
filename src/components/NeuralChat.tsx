@@ -45,7 +45,7 @@ interface NeuralChatProps {
   conversation: Conversation | null;
   onUpdateMessages: (convId: string | null, messages: ChatMessage[], firstTitle?: string) => string;
   coins: number;
-  onSpendCoins: (amount: number) => boolean;
+  onBalanceChange: (coins: number) => void;
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   poolModels: PoolModelSnapshot[];
@@ -175,7 +175,7 @@ export function NeuralChat({
   conversation,
   onUpdateMessages,
   coins,
-  onSpendCoins,
+  onBalanceChange,
   settings,
   onUpdateSettings,
   poolModels,
@@ -224,7 +224,14 @@ export function NeuralChat({
     [poolModels]
   );
 
-  const effectiveCost = settings.pinnedModelId ? COIN_COSTS.chat : activeMode.coinCost;
+  const isPinnedDeep = Boolean(
+    settings.pinnedModelId && (DEEP_MODEL_IDS as readonly string[]).includes(settings.pinnedModelId)
+  );
+  const effectiveCost = settings.pinnedModelId
+    ? isPinnedDeep
+      ? COIN_COSTS.chatDeep
+      : COIN_COSTS.chat
+    : activeMode.coinCost;
   const isDeepMaxDock = !settings.pinnedModelId && activeMode.zone === 'deep' && activeMode.isMax;
   const isFastMaxDock = !settings.pinnedModelId && activeMode.zone === 'fast' && activeMode.isMax;
 
@@ -407,7 +414,7 @@ export function NeuralChat({
           : raw;
 
     const usingDeepMode = !settings.pinnedModelId && activeMode.zone === 'deep';
-    const currentCost = settings.pinnedModelId ? COIN_COSTS.chat : activeMode.coinCost;
+    const currentCost = effectiveCost;
 
     if (usingDeepMode && coins < currentCost) {
       onUpdateSettings({modelSliderValue: 50});
@@ -423,7 +430,6 @@ export function NeuralChat({
       return;
     }
 
-    if (!onSpendCoins(currentCost)) return;
     if (settings.soundEnabled) playSoftClick();
 
     const hasImageAttachment = attachments.some((a) => a.mimeType.startsWith('image/'));
@@ -448,7 +454,7 @@ export function NeuralChat({
     };
 
     const rawHistory = [...messages, userMsg];
-    const cappedHistory = usingDeepMode ? rawHistory.slice(-6) : rawHistory;
+    const cappedHistory = usingDeepMode ? rawHistory.slice(-6) : rawHistory.slice(-12);
     const historyForApi = cappedHistory.map((m) => ({
       role: m.role,
       content: m.content,
@@ -493,7 +499,7 @@ export function NeuralChat({
     const effectivePreferredOrder = settings.pinnedModelId
       ? settings.preferredModelOrder
       : hasImageAttachment
-        ? [...activeMode.preferredOrder, 'gemini-3.5-flash-lite', 'gpt-4o-mini']
+        ? ['gemma-4-31b-it', 'gemini-3.5-flash-lite', ...activeMode.preferredOrder, 'gpt-4o-mini']
         : searchActive
           ? ['gemini-3.5-flash-lite', ...activeMode.preferredOrder]
           : activeMode.preferredOrder;
@@ -536,13 +542,26 @@ export function NeuralChat({
         }
         const errData = (await response.json().catch(() => ({}))) as {
           error?: string;
+          code?: string;
+          coins?: number;
           banned?: boolean;
           ban?: BanInfo;
         };
+        if (typeof errData.coins === 'number' && Number.isFinite(errData.coins)) {
+          onBalanceChange(errData.coins);
+        }
         if (response.status === 403 && errData.banned && errData.ban) {
           skipDeepFallback = true;
           onBanned(errData.ban);
           throw new Error(errData.error || 'Erişiminiz engellendi.');
+        }
+        if (response.status === 403 && errData.code === 'INSUFFICIENT_COINS') {
+          skipDeepFallback = true;
+          if (usingDeepMode) onUpdateSettings({modelSliderValue: 50});
+          onUpdateMessages(conversation?.id ?? null, messages);
+          setInput(raw);
+          flashNotice(errData.error || 'Yetersiz kredi! Günlük Yıldız Patlat ile Coin kazanabilirsin.', 'warning');
+          return;
         }
         if (response.status === 401) {
           skipDeepFallback = true;
@@ -550,6 +569,12 @@ export function NeuralChat({
           throw new Error('Oturum süresi doldu, lütfen yeniden giriş yapın.');
         }
         throw new Error(errData.error || `Sunucu hatası (${response.status})`);
+      }
+
+      const headerCoinsRaw = response.headers.get('X-Burak-Remaining-Coins');
+      const headerCoins = headerCoinsRaw !== null ? Number(headerCoinsRaw) : NaN;
+      if (Number.isFinite(headerCoins) && headerCoins >= 0) {
+        onBalanceChange(headerCoins);
       }
 
       const reader = response.body.getReader();
@@ -579,6 +604,9 @@ export function NeuralChat({
               continue;
             }
 
+            if (typeof payload.coins === 'number' && Number.isFinite(payload.coins)) {
+              onBalanceChange(payload.coins);
+            }
             if (currentEvent === 'meta') {
               metaModelId = String(payload.model || '');
               metaLabel = String(payload.label || '');
@@ -948,16 +976,22 @@ export function NeuralChat({
                             </div>
                             <div className="flex flex-wrap gap-2">
                               {msg.sources.slice(0, 6).map((src) => {
+                                let safeUrl: string | null = null;
                                 let host = src.url;
                                 try {
-                                  host = new URL(src.url).hostname.replace(/^www\./, '');
+                                  const parsed = new URL(src.url);
+                                  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                                    safeUrl = parsed.toString();
+                                    host = parsed.hostname.replace(/^www\./, '');
+                                  }
                                 } catch {
-                                  // keep raw
+                                  safeUrl = null;
                                 }
+                                if (!safeUrl) return null;
                                 return (
                                   <a
-                                    key={src.url}
-                                    href={src.url}
+                                    key={safeUrl}
+                                    href={safeUrl}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="btn-liquid inline-flex items-center gap-1.5 rounded-lg border border-slate-900/[0.08] bg-slate-50 px-2.5 py-1 text-[11.5px] font-medium text-sky-700"

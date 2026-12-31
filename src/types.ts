@@ -7,12 +7,32 @@ export type NavSection =
   | 'admin'
   | 'settings';
 
-export type ModelProvider = 'gemini' | 'groq' | 'openai';
+export type ModelProvider =
+  | 'gemini'
+  | 'groq'
+  | 'openai'
+  | 'cloudflare'
+  | 'cerebras'
+  | 'openrouter';
+
+export interface ProviderStatuses {
+  gemini: boolean;
+  groq: boolean;
+  openai: boolean;
+  cloudflare: boolean;
+  cerebras: boolean;
+  openrouter: boolean;
+}
 
 export interface AuthUser {
   id: string;
   username: string;
+  email?: string | null;
   role: 'admin' | 'user';
+  coins: number;
+  lastStarAt: number | null;
+  starStreak: number;
+  signupBonusGranted?: boolean;
   createdAt: number;
   lastLoginAt: number | null;
   lastIp: string | null;
@@ -79,6 +99,8 @@ export interface PoolModelSnapshot {
   supportsSearch: boolean;
   supportsThinking: boolean;
   supportsVision?: boolean;
+  dailyUsed?: number;
+  dailyLimit?: number;
   stats: {
     requests: number;
     successes: number;
@@ -87,7 +109,7 @@ export interface PoolModelSnapshot {
     cooldownUntil: number;
     lastLatencyMs: number | null;
     lastError: string | null;
-    status: 'ready' | 'cooldown' | 'unconfigured';
+    status: 'ready' | 'cooldown' | 'daily_cap' | 'unconfigured';
     remainingCooldownSec: number;
   };
 }
@@ -145,11 +167,16 @@ export interface AppSettings {
 }
 
 export const DEFAULT_MODEL_ORDER = [
+  'gemma-4-31b-it',
+  'gemini-3.5-flash-lite',
+  'gemma-4-26b-a4b-it',
   'qwen/qwen3.8-27b',
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
   'allam-2-7b',
-  'gemini-3.5-flash-lite',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  'qwen-3-32b',
+  'openrouter/free',
   'gpt-4o-mini',
   'gpt-4.1-mini',
   'gemini-helium',
@@ -175,7 +202,8 @@ export const DEFAULT_PROFILE: UserProfile = {
 export const STARTING_COINS = 15;
 
 export const COIN_COSTS = {
-  chat: 1,      // Neural Chat ve Görsel Analiz
+  chat: 0.5,    // Neural Chat (Standart ve Ultra Hızlı) ve Görsel Analiz
+  chatDeep: 2,  // Derin Düşünme (Gemini Helium / Hydrogen)
   voice: 1,     // Canlı Küre oturumu / sesli tur
   builder: 3,   // Web Oluşturucu (HTML/Tailwind üretimi)
   image: 5,     // Resim Stüdyosu (yüksek maliyetli görsel üretim)

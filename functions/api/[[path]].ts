@@ -26,6 +26,9 @@ export interface PagesEnv {
   GEMINI_API_KEY?: string;
   GROQ_API_KEY?: string;
   OPENAI_API_KEY?: string;
+  OPENAI_DAILY_MAX_REQUESTS?: string;
+  CEREBRAS_API_KEY?: string;
+  OPENROUTER_API_KEY?: string;
 }
 
 interface PagesContext {
@@ -35,7 +38,24 @@ interface PagesContext {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-type ModelProvider = 'gemini' | 'groq' | 'openai';
+type ModelProvider =
+  | 'gemini'
+  | 'groq'
+  | 'openai'
+  | 'cloudflare'
+  | 'cerebras'
+  | 'openrouter';
+
+type OpenAiCompatProvider =
+  | 'groq'
+  | 'openai'
+  | 'cloudflare'
+  | 'cerebras'
+  | 'openrouter';
+
+interface DailyCapMap {
+  openai?: {used: number; limit: number; dayUtc?: string};
+}
 
 interface PoolModelMeta {
   id: string;
@@ -54,14 +74,30 @@ interface PoolModelMeta {
 interface DbUser {
   id: string;
   username: string;
+  email: string | null;
   password_hash: string;
   role: 'admin' | 'user';
+  coins: number;
+  last_star_at: number | null;
+  star_streak: number;
+  signup_ip: string | null;
+  signup_bonus_granted: number;
   created_at: number;
   last_login_at: number | null;
   last_ip: string | null;
   is_banned: number;
   ban_until: number | null;
   ban_reason: string | null;
+}
+
+interface DbStarDrop {
+  id: string;
+  user_id: string;
+  rarity: 'black_hole' | 'neutron' | 'supernova' | 'blue_giant' | 'yellow_dwarf';
+  name: string;
+  coins: number;
+  streak_bonus: number;
+  opened_at: number;
 }
 
 interface DbIpBan {
@@ -112,15 +148,203 @@ interface IncomingMessage {
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14;
 const PBKDF2_ITERATIONS = 100_000;
 
+const STARTING_COINS = 15;
+const SIGNUP_BONUS_WINDOW_MS = 24 * 60 * 60 * 1000;
+const SIGNUP_BONUS_MAX_PER_IP = 1;
+const STAR_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const STAR_STREAK_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+const COIN_COSTS = {
+  chatFast: 0.5,
+  chat: 0.5,
+  chatDeep: 2,
+  voice: 1,
+  builder: 3,
+  image: 5,
+} as const;
+
+const DEEP_MODEL_IDS = new Set(['gemini-helium', 'gemini-4-hydrogen']);
+const DEFAULT_OPENAI_DAILY_MAX_REQUESTS = 100;
+
+function getUtcDayKey(ts = Date.now()): string {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function getOpenAiDailyLimit(env: PagesEnv): number {
+  const raw = env.OPENAI_DAILY_MAX_REQUESTS;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_OPENAI_DAILY_MAX_REQUESTS;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_OPENAI_DAILY_MAX_REQUESTS;
+  return Math.min(100_000, parsed);
+}
+
+const COSMIC_LOOT_TABLE: Array<{
+  rarity: DbStarDrop['rarity'];
+  name: string;
+  coins: number;
+  chance: number;
+}> = [
+  {rarity: 'black_hole', name: 'Kara Delik', chance: 4, coins: 50},
+  {rarity: 'neutron', name: 'Nötron Yıldızı', chance: 11, coins: 25},
+  {rarity: 'supernova', name: 'Süpernova', chance: 20, coins: 14},
+  {rarity: 'blue_giant', name: 'Mavi Dev', chance: 30, coins: 8},
+  {rarity: 'yellow_dwarf', name: 'Sarı Cüce', chance: 35, coins: 4},
+];
+
+function roundCoins(value: number): number {
+  return Math.max(0, Math.round(value * 10) / 10);
+}
+
+function normalizeUserRow(row: DbUser): DbUser {
+  return {
+    ...row,
+    email: row.email ?? null,
+    coins: Number.isFinite(Number(row.coins)) ? roundCoins(Number(row.coins)) : STARTING_COINS,
+    last_star_at:
+      row.last_star_at !== null && row.last_star_at !== undefined && Number(row.last_star_at) > 0
+        ? Number(row.last_star_at)
+        : null,
+    star_streak: Number.isFinite(Number(row.star_streak))
+      ? Math.max(0, Math.floor(Number(row.star_streak)))
+      : 0,
+    signup_ip: row.signup_ip ?? null,
+    signup_bonus_granted:
+      row.signup_bonus_granted !== null && row.signup_bonus_granted !== undefined
+        ? Number(row.signup_bonus_granted)
+        : 1,
+  };
+}
+
+function rollCosmicLootServer() {
+  // Unbiased uniform roll in [0, 99] using Web Crypto rejection sampling
+  const arr = new Uint32Array(1);
+  let value = 0;
+  do {
+    crypto.getRandomValues(arr);
+    value = arr[0];
+  } while (value >= 4_294_967_200);
+  const roll = value % 100;
+  let acc = 0;
+  for (const item of COSMIC_LOOT_TABLE) {
+    acc += item.chance;
+    if (roll < acc) return item;
+  }
+  return COSMIC_LOOT_TABLE[COSMIC_LOOT_TABLE.length - 1];
+}
+
+function computeServerChatCost(params: {
+  preferredOrder?: unknown;
+  pinnedModelId?: unknown;
+  strictOrder?: unknown;
+  useWebSearch?: unknown;
+  hasImageAttachment?: boolean;
+}): number {
+  const pinned = typeof params.pinnedModelId === 'string' ? params.pinnedModelId.trim() : '';
+  if (pinned) {
+    return DEEP_MODEL_IDS.has(pinned) ? COIN_COSTS.chatDeep : COIN_COSTS.chat;
+  }
+  const order = Array.isArray(params.preferredOrder)
+    ? params.preferredOrder.filter((id): id is string => typeof id === 'string')
+    : [];
+
+  if (order.length > 0 && DEEP_MODEL_IDS.has(order[0])) {
+    return COIN_COSTS.chatDeep;
+  }
+  return COIN_COSTS.chat;
+}
+
+const rateBuckets = new Map<string, number[]>();
+
+function checkRateLimit(
+  key: string,
+  limit: number,
+  windowMs: number
+): {allowed: boolean; retryAfterSec: number} {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const fresh = (rateBuckets.get(key) ?? []).filter((ts) => ts > cutoff);
+  if (fresh.length >= limit) {
+    const retryAfterSec = Math.max(1, Math.ceil((fresh[0] + windowMs - now) / 1000));
+    rateBuckets.set(key, fresh);
+    return {allowed: false, retryAfterSec};
+  }
+  fresh.push(now);
+  rateBuckets.set(key, fresh);
+  if (rateBuckets.size > 3000) {
+    for (const [k, tsList] of rateBuckets.entries()) {
+      const active = tsList.filter((ts) => ts > cutoff);
+      if (active.length === 0) rateBuckets.delete(k);
+      else rateBuckets.set(k, active);
+    }
+  }
+  return {allowed: true, retryAfterSec: 0};
+}
+
+function isValidIpAddress(ip: string): boolean {
+  const clean = ip.trim();
+  if (!clean || clean === 'unknown' || clean.length > 45) return false;
+  const ipv4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+  if (ipv4.test(clean)) return true;
+  const ipv6 = /^[0-9a-fA-F:]+$/;
+  return clean.includes(':') && ipv6.test(clean);
+}
+
+function isAllowedImageMime(mime: string): boolean {
+  const clean = mime.trim().toLowerCase().split(';')[0];
+  return (
+    clean === 'image/jpeg' ||
+    clean === 'image/jpg' ||
+    clean === 'image/png' ||
+    clean === 'image/webp'
+  );
+}
+
 const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
+  {
+    id: 'gemma-4-31b-it',
+    label: 'Gemma 4 31B IT',
+    provider: 'gemini',
+    tier: 'Birincil',
+    description: 'Yeni ana model — 256K bağlam, görsel anlama ve günde ~14.4K geniş istek limiti.',
+    qualityRank: 1,
+    limitLabel: 'Birincil · ~14.4K/gün',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: true,
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    provider: 'gemini',
+    tier: 'Birincil',
+    description: 'Hızlı birincil eş — Google Arama, görsel analiz ve yüksek günlük kota.',
+    qualityRank: 2,
+    limitLabel: 'Birincil · Arama',
+    supportsSearch: true,
+    supportsThinking: true,
+    supportsVision: true,
+    defaultThinkingLevel: 'minimal',
+  },
+  {
+    id: 'gemma-4-26b-a4b-it',
+    label: 'Gemma 4 26B MoE',
+    provider: 'gemini',
+    tier: 'Birincil',
+    description: 'Ultra hızlı MoE (A4B) — düşük gecikme, görsel destek ve ~14.4K/gün kota.',
+    qualityRank: 3,
+    limitLabel: 'Hızlı MoE · ~14.4K/gün',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: true,
+  },
   {
     id: 'qwen/qwen3.8-27b',
     label: 'Qwen 3.8 27B · Groq',
     provider: 'groq',
-    tier: 'Birincil',
-    description: 'Varsayılan ana model — Groq üzerinde yüksek kalite, kodlama ve hızlı yanıt.',
-    qualityRank: 1,
-    limitLabel: 'Varsayılan · Hızlı',
+    tier: 'Yedek',
+    description: 'Güçlü Groq yedeği — kodlama ve günlük sohbet için yüksek hız.',
+    qualityRank: 4,
+    limitLabel: 'Groq Yedek',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
@@ -130,8 +354,8 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'GPT-OSS 120B · Groq',
     provider: 'groq',
     tier: 'Yedek',
-    description: 'Güçlü Groq alternatifi — akıl yürütme ve kodlama için büyük model.',
-    qualityRank: 2,
+    description: 'Büyük Groq alternatifi — akıl yürütme ve kodlama için güçlü yedek.',
+    qualityRank: 5,
     limitLabel: 'Güçlü Groq',
     supportsSearch: false,
     supportsThinking: false,
@@ -143,7 +367,7 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     provider: 'groq',
     tier: 'Yedek',
     description: 'Hızlı Groq yedek modeli — dengeli kalite ve düşük gecikme.',
-    qualityRank: 3,
+    qualityRank: 6,
     limitLabel: 'Yedek · Hızlı',
     supportsSearch: false,
     supportsThinking: false,
@@ -155,33 +379,56 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     provider: 'groq',
     tier: 'Kota Kalkanı',
     description: 'En hızlı Groq modeli — basit sorular ve kesintisiz kota koruması.',
-    qualityRank: 4,
+    qualityRank: 7,
     limitLabel: 'Ultra Hızlı',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    provider: 'gemini',
+    id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    label: 'Llama 3.3 70B · Cloudflare',
+    provider: 'cloudflare',
     tier: 'Kota Kalkanı',
-    description: 'Ekonomik görsel analiz ve web arama yedek modeli.',
-    qualityRank: 5,
-    limitLabel: 'Ekonomik Yedek',
-    supportsSearch: true,
-    supportsThinking: true,
-    supportsVision: true,
-    defaultThinkingLevel: 'minimal',
+    description: 'Workers AI metin yedeği — mevcut Cloudflare hesabıyla 10K Nöron/gün ortak havuz.',
+    qualityRank: 8,
+    limitLabel: 'Workers AI · 10K/gün',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
+  },
+  {
+    id: 'qwen-3-32b',
+    label: 'Qwen 3 32B · Cerebras',
+    provider: 'cerebras',
+    tier: 'Yedek',
+    description: 'Opsiyonel ultra hızlı çıkarım — CEREBRAS_API_KEY eklendiğinde devreye girer.',
+    qualityRank: 9,
+    limitLabel: 'Opsiyonel · Hızlı',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
+  },
+  {
+    id: 'openrouter/free',
+    label: 'Free Router · OpenRouter',
+    provider: 'openrouter',
+    tier: 'Kota Kalkanı',
+    description: 'Opsiyonel ücretsiz yönlendirici — OPENROUTER_API_KEY eklendiğinde aktifleşir.',
+    qualityRank: 10,
+    limitLabel: 'Opsiyonel · Ücretsiz',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
   },
   {
     id: 'gpt-4o-mini',
     label: 'GPT-4o Mini · OpenAI',
     provider: 'openai',
-    tier: 'Kota Kalkanı',
-    description: 'Hızlı, ekonomik ve görsel destekli OpenAI yedek modeli.',
-    qualityRank: 6,
-    limitLabel: 'Geniş Limit',
+    tier: 'Yedek',
+    description: 'Günlük güvenlik limitli ücretli yedek — hızlı ve görsel destekli.',
+    qualityRank: 11,
+    limitLabel: 'Günlük Limitli',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: true,
@@ -191,9 +438,9 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'GPT-4.1 Mini · OpenAI',
     provider: 'openai',
     tier: 'Yedek',
-    description: 'OpenAI dengeli kodlama, metin ve görsel analiz desteği.',
-    qualityRank: 7,
-    limitLabel: 'Dengeli Limit',
+    description: 'Günlük güvenlik limitli ücretli yedek — dengeli kod ve görsel analiz.',
+    qualityRank: 12,
+    limitLabel: 'Günlük Limitli',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: true,
@@ -203,8 +450,8 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'Gemini Helium',
     provider: 'gemini',
     tier: 'Yedek',
-    description: 'Yüksek model — yalnızca Derin Düşünme veya manuel seçimde kullanılır.',
-    qualityRank: 8,
+    description: 'Yüksek model — yalnızca Derin Düşünme veya Web Oluşturucu için ayrılır.',
+    qualityRank: 13,
     limitLabel: 'Derin · Manuel',
     supportsSearch: true,
     supportsThinking: true,
@@ -216,8 +463,8 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'Gemini 4 Hydrogen',
     provider: 'gemini',
     tier: 'Yedek',
-    description: 'Yüksek akıl yürütme — yalnızca Derin Düşünme veya manuel seçimde kullanılır.',
-    qualityRank: 9,
+    description: 'Yüksek akıl yürütme — yalnızca Derin Düşünme veya Web Oluşturucu için ayrılır.',
+    qualityRank: 14,
     limitLabel: 'Derin · Manuel',
     supportsSearch: true,
     supportsThinking: true,
@@ -269,7 +516,16 @@ function getProviderStatuses(env: PagesEnv) {
     gemini: Boolean(env.GEMINI_API_KEY?.trim()),
     groq: Boolean(env.GROQ_API_KEY?.trim()),
     openai: Boolean(env.OPENAI_API_KEY?.trim()),
+    cloudflare: Boolean(
+      env.CLOUDFLARE_ACCOUNT_ID?.trim() && env.CLOUDFLARE_API_TOKEN?.trim()
+    ),
+    cerebras: Boolean(env.CEREBRAS_API_KEY?.trim()),
+    openrouter: Boolean(env.OPENROUTER_API_KEY?.trim()),
   };
+}
+
+function hasAnyConfiguredProvider(p: ReturnType<typeof getProviderStatuses>): boolean {
+  return Boolean(p.gemini || p.groq || p.openai || p.cloudflare || p.cerebras || p.openrouter);
 }
 
 function getD1Source(env: PagesEnv): 'binding' | 'rest' | 'missing' {
@@ -284,21 +540,27 @@ function getD1Source(env: PagesEnv): 'binding' | 'rest' | 'missing' {
   return 'missing';
 }
 
-function getPoolSnapshot(env: PagesEnv) {
+function getPoolSnapshot(env: PagesEnv, dailyCaps?: DailyCapMap) {
   const now = Date.now();
   const providers = getProviderStatuses(env);
   return DEFAULT_POOL_MODELS.map((model) => {
     const s = ensureStats(model.id);
     const configured = providers[model.provider];
     const remainingCooldownSec = Math.max(0, Math.ceil((s.cooldownUntil - now) / 1000));
+    const cap = model.provider === 'openai' ? dailyCaps?.openai : undefined;
+    const dailyCapReached = Boolean(cap && cap.used >= cap.limit);
     const status = !configured
       ? 'unconfigured'
-      : remainingCooldownSec > 0
-        ? 'cooldown'
-        : 'ready';
+      : dailyCapReached
+        ? 'daily_cap'
+        : remainingCooldownSec > 0
+          ? 'cooldown'
+          : 'ready';
     return {
       ...model,
       configured,
+      dailyUsed: cap?.used,
+      dailyLimit: cap?.limit,
       stats: {
         ...s,
         status,
@@ -312,6 +574,8 @@ function baseHeaders(extra?: Record<string, string>): Headers {
   const headers = new Headers({
     'Cache-Control': 'no-store',
     'X-BurakAI-Backend': 'cloudflare-pages-function',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
   });
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
@@ -393,13 +657,8 @@ async function ensureSchema(env: PagesEnv): Promise<void> {
     try {
       const existing = await d1Query<{name: string}>(
         env,
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('users','ip_bans','messages','sessions')"
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('users','ip_bans','messages','sessions','star_history','provider_daily_usage')"
       );
-      if (existing.length >= 4) {
-        schemaReady = true;
-        return;
-      }
-
       const existingSet = new Set(existing.map((r) => r.name));
       const statements: Array<[string, string]> = [
         [
@@ -407,14 +666,32 @@ async function ensureSchema(env: PagesEnv): Promise<void> {
           `CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
             username TEXT NOT NULL UNIQUE,
+            email TEXT,
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL DEFAULT 'user',
+            coins REAL NOT NULL DEFAULT ${STARTING_COINS},
+            last_star_at INTEGER,
+            star_streak INTEGER NOT NULL DEFAULT 0,
+            signup_ip TEXT,
+            signup_bonus_granted INTEGER NOT NULL DEFAULT 1,
             created_at INTEGER NOT NULL,
             last_login_at INTEGER,
             last_ip TEXT,
             is_banned INTEGER NOT NULL DEFAULT 0,
             ban_until INTEGER,
             ban_reason TEXT
+          )`,
+        ],
+        [
+          'star_history',
+          `CREATE TABLE IF NOT EXISTS star_history (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            rarity TEXT NOT NULL,
+            name TEXT NOT NULL,
+            coins REAL NOT NULL,
+            streak_bonus REAL NOT NULL DEFAULT 0,
+            opened_at INTEGER NOT NULL
           )`,
         ],
         [
@@ -453,6 +730,16 @@ async function ensureSchema(env: PagesEnv): Promise<void> {
             created_at INTEGER NOT NULL
           )`,
         ],
+        [
+          'provider_daily_usage',
+          `CREATE TABLE IF NOT EXISTS provider_daily_usage (
+            provider TEXT NOT NULL,
+            day_utc TEXT NOT NULL,
+            request_count INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (provider, day_utc)
+          )`,
+        ],
       ];
 
       for (const [name, sql] of statements) {
@@ -460,6 +747,32 @@ async function ensureSchema(env: PagesEnv): Promise<void> {
           await d1Query(env, sql);
         }
       }
+
+      const cols = await d1Query<{name: string}>(env, 'PRAGMA table_info(users)');
+      const colNames = new Set(cols.map((c) => c.name));
+      const migrations: Array<[string, string]> = [
+        ['email', 'ALTER TABLE users ADD COLUMN email TEXT'],
+        ['coins', `ALTER TABLE users ADD COLUMN coins REAL NOT NULL DEFAULT ${STARTING_COINS}`],
+        ['last_star_at', 'ALTER TABLE users ADD COLUMN last_star_at INTEGER'],
+        ['star_streak', 'ALTER TABLE users ADD COLUMN star_streak INTEGER NOT NULL DEFAULT 0'],
+        ['signup_ip', 'ALTER TABLE users ADD COLUMN signup_ip TEXT'],
+        ['signup_bonus_granted', 'ALTER TABLE users ADD COLUMN signup_bonus_granted INTEGER NOT NULL DEFAULT 1'],
+      ];
+      for (const [col, alterSql] of migrations) {
+        if (!colNames.has(col)) {
+          await d1Query(env, alterSql);
+        }
+      }
+
+      await d1Query(
+        env,
+        'CREATE INDEX IF NOT EXISTS idx_star_history_user_time ON star_history(user_id, opened_at DESC)'
+      );
+      await d1Query(
+        env,
+        'CREATE INDEX IF NOT EXISTS idx_users_signup_ip ON users(signup_ip, created_at DESC)'
+      );
+
       schemaReady = true;
     } finally {
       schemaPromise = null;
@@ -467,6 +780,126 @@ async function ensureSchema(env: PagesEnv): Promise<void> {
   })();
 
   return schemaPromise;
+}
+
+async function tryDeductCoins(
+  env: PagesEnv,
+  userId: string,
+  amount: number
+): Promise<{ok: true; coins: number} | {ok: false; coins: number}> {
+  const cost = roundCoins(amount);
+  if (cost <= 0) {
+    const rows = await d1Query<DbUser>(env, 'SELECT * FROM users WHERE id = ? LIMIT 1', [userId]);
+    return {ok: true, coins: rows[0] ? normalizeUserRow(rows[0]).coins : 0};
+  }
+  const rows = await d1Query<{coins: number}>(
+    env,
+    `UPDATE users
+     SET coins = ROUND(coins - ?, 1)
+     WHERE id = ? AND ROUND(coins, 1) >= ?
+     RETURNING coins`,
+    [cost, userId, cost]
+  );
+  if (rows.length > 0) {
+    return {ok: true, coins: roundCoins(Number(rows[0].coins))};
+  }
+  const current = await d1Query<DbUser>(env, 'SELECT * FROM users WHERE id = ? LIMIT 1', [userId]);
+  return {ok: false, coins: current[0] ? normalizeUserRow(current[0]).coins : 0};
+}
+
+async function refundCoins(env: PagesEnv, userId: string, amount: number): Promise<number> {
+  const credit = roundCoins(amount);
+  if (credit <= 0) return 0;
+  const rows = await d1Query<{coins: number}>(
+    env,
+    'UPDATE users SET coins = ROUND(coins + ?, 1) WHERE id = ? RETURNING coins',
+    [credit, userId]
+  );
+  return rows[0] ? roundCoins(Number(rows[0].coins)) : 0;
+}
+
+const memProviderDailyUsage = new Map<string, number>();
+
+async function getProviderDailyUsageCount(
+  env: PagesEnv,
+  provider: string,
+  now = Date.now()
+): Promise<{used: number; dayUtc: string}> {
+  const dayUtc = getUtcDayKey(now);
+  const key = `${provider}:${dayUtc}`;
+  if (getD1Source(env) === 'missing') {
+    return {used: memProviderDailyUsage.get(key) ?? 0, dayUtc};
+  }
+  await ensureSchema(env);
+  const rows = await d1Query<{request_count: number}>(
+    env,
+    'SELECT request_count FROM provider_daily_usage WHERE provider = ? AND day_utc = ? LIMIT 1',
+    [provider, dayUtc]
+  );
+  return {used: Number(rows[0]?.request_count ?? 0), dayUtc};
+}
+
+async function tryConsumeProviderDailyQuota(
+  env: PagesEnv,
+  provider: string,
+  limit: number,
+  now = Date.now()
+): Promise<{allowed: boolean; used: number; limit: number; dayUtc: string}> {
+  const safeLimit = Math.max(0, Math.floor(limit));
+  const dayUtc = getUtcDayKey(now);
+  const key = `${provider}:${dayUtc}`;
+  if (safeLimit === 0) {
+    const cur = await getProviderDailyUsageCount(env, provider, now);
+    return {allowed: false, used: cur.used, limit: safeLimit, dayUtc};
+  }
+  if (getD1Source(env) === 'missing') {
+    const current = memProviderDailyUsage.get(key) ?? 0;
+    if (current >= safeLimit) return {allowed: false, used: current, limit: safeLimit, dayUtc};
+    const next = current + 1;
+    memProviderDailyUsage.set(key, next);
+    return {allowed: true, used: next, limit: safeLimit, dayUtc};
+  }
+  await ensureSchema(env);
+  const rows = await d1Query<{request_count: number}>(
+    env,
+    `INSERT INTO provider_daily_usage (provider, day_utc, request_count, updated_at)
+     VALUES (?, ?, 1, ?)
+     ON CONFLICT(provider, day_utc) DO UPDATE SET
+       request_count = request_count + 1,
+       updated_at = excluded.updated_at
+     WHERE provider_daily_usage.request_count < ?
+     RETURNING request_count`,
+    [provider, dayUtc, now, safeLimit]
+  );
+  if (rows.length > 0) {
+    return {allowed: true, used: Number(rows[0].request_count), limit: safeLimit, dayUtc};
+  }
+  const cur = await getProviderDailyUsageCount(env, provider, now);
+  return {allowed: false, used: cur.used, limit: safeLimit, dayUtc};
+}
+
+async function loadDailyCaps(env: PagesEnv): Promise<DailyCapMap> {
+  const limit = getOpenAiDailyLimit(env);
+  const usage = await getProviderDailyUsageCount(env, 'openai').catch(() => ({
+    used: 0,
+    dayUtc: getUtcDayKey(),
+  }));
+  return {openai: {used: usage.used, limit, dayUtc: usage.dayUtc}};
+}
+
+async function listStarHistory(env: PagesEnv, userId: string, limit = 20): Promise<DbStarDrop[]> {
+  const safeLimit = Math.max(1, Math.min(50, limit));
+  const rows = await d1Query<DbStarDrop>(
+    env,
+    'SELECT * FROM star_history WHERE user_id = ? ORDER BY opened_at DESC LIMIT ?',
+    [userId, safeLimit]
+  );
+  return rows.map((r) => ({
+    ...r,
+    coins: Number(r.coins),
+    streak_bonus: Number(r.streak_bonus),
+    opened_at: Number(r.opened_at),
+  }));
 }
 
 // =========================================================================
@@ -648,17 +1081,50 @@ function extractBearerToken(request: Request): string | null {
   return parseCookieValue(request.headers.get('cookie'), SESSION_COOKIE_NAME);
 }
 
+function verifyCsrfOrigin(request: Request): boolean {
+  const auth = request.headers.get('authorization');
+  if (auth && auth.toLowerCase().startsWith('bearer ') && auth.slice(7).trim().length > 0) {
+    return true;
+  }
+  const cookieHeader = request.headers.get('cookie') || '';
+  if (!cookieHeader.includes(`${SESSION_COOKIE_NAME}=`)) return true;
+
+  const secFetchSite = (request.headers.get('sec-fetch-site') || '').toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
+
+  const originHeader = (request.headers.get('origin') || '').trim();
+  if (!originHeader) {
+    return secFetchSite !== 'cross-site';
+  }
+  try {
+    const originHost = new URL(originHeader).host.toLowerCase();
+    const rawHost = (request.headers.get('x-forwarded-host') || new URL(request.url).host)
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(rawHost && originHost === rawHost);
+  } catch {
+    return false;
+  }
+}
+
 function sanitizePublicUser(user: DbUser) {
+  const normalized = normalizeUserRow(user);
   return {
-    id: user.id,
-    username: user.username,
-    role: user.role,
-    createdAt: user.created_at,
-    lastLoginAt: user.last_login_at,
-    lastIp: user.last_ip,
-    isBanned: user.is_banned === 1,
-    banUntil: user.ban_until,
-    banReason: user.ban_reason,
+    id: normalized.id,
+    username: normalized.username,
+    email: normalized.email,
+    role: normalized.role,
+    coins: normalized.coins,
+    lastStarAt: normalized.last_star_at,
+    starStreak: normalized.star_streak,
+    signupBonusGranted: normalized.signup_bonus_granted === 1,
+    createdAt: normalized.created_at,
+    lastLoginAt: normalized.last_login_at,
+    lastIp: normalized.last_ip,
+    isBanned: normalized.is_banned === 1,
+    banUntil: normalized.ban_until,
+    banReason: normalized.ban_reason,
   };
 }
 
@@ -743,7 +1209,7 @@ async function authenticateRequest(request: Request, env: PagesEnv): Promise<
   }
 
   const users = await d1Query<DbUser>(env, 'SELECT * FROM users WHERE id = ? LIMIT 1', [session.user_id]);
-  const user = users[0];
+  const user = users[0] ? normalizeUserRow(users[0]) : undefined;
   if (!user) {
     return {ok: false, status: 401, error: 'Kullanıcı hesabı bulunamadı.'};
   }
@@ -913,25 +1379,64 @@ function buildOpenAiMessages(
   return out;
 }
 
+function resolveOpenAiCompatEndpoint(
+  env: PagesEnv,
+  provider: OpenAiCompatProvider
+): {url: string; key: string; extraHeaders?: Record<string, string>} {
+  if (provider === 'groq') {
+    const key = env.GROQ_API_KEY?.trim() || '';
+    if (!key) throw new Error('401 GROQ_API_KEY tanımlı değil.');
+    return {url: 'https://api.groq.com/openai/v1/chat/completions', key};
+  }
+  if (provider === 'cloudflare') {
+    const accountId = env.CLOUDFLARE_ACCOUNT_ID?.trim() || '';
+    const key = env.CLOUDFLARE_API_TOKEN?.trim() || '';
+    if (!accountId || !key) {
+      throw new Error('401 CLOUDFLARE_ACCOUNT_ID veya CLOUDFLARE_API_TOKEN tanımlı değil.');
+    }
+    return {
+      url: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/v1/chat/completions`,
+      key,
+    };
+  }
+  if (provider === 'cerebras') {
+    const key = env.CEREBRAS_API_KEY?.trim() || '';
+    if (!key) throw new Error('401 CEREBRAS_API_KEY tanımlı değil.');
+    return {url: 'https://api.cerebras.ai/v1/chat/completions', key};
+  }
+  if (provider === 'openrouter') {
+    const key = env.OPENROUTER_API_KEY?.trim() || '';
+    if (!key) throw new Error('401 OPENROUTER_API_KEY tanımlı değil.');
+    return {
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      key,
+      extraHeaders: {
+        'HTTP-Referer': 'https://burakai.pages.dev',
+        'X-Title': 'burakai-rebuilded',
+      },
+    };
+  }
+  const key = env.OPENAI_API_KEY?.trim() || '';
+  if (!key) throw new Error('401 OPENAI_API_KEY tanımlı değil.');
+  return {url: 'https://api.openai.com/v1/chat/completions', key};
+}
+
 async function* streamOpenAiCompat(params: {
   env: PagesEnv;
-  provider: 'groq' | 'openai';
+  provider: OpenAiCompatProvider;
   model: string;
   systemInstruction: string;
   messages: IncomingMessage[];
   includeVision: boolean;
 }): AsyncGenerator<string, void, unknown> {
-  const key =
-    params.provider === 'groq'
-      ? params.env.GROQ_API_KEY?.trim()
-      : params.env.OPENAI_API_KEY?.trim();
-  const url =
-    params.provider === 'groq'
-      ? 'https://api.groq.com/openai/v1/chat/completions'
-      : 'https://api.openai.com/v1/chat/completions';
-  if (!key) throw new Error(`401 ${params.provider.toUpperCase()}_API_KEY tanımlı değil.`);
+  const {url, key, extraHeaders} = resolveOpenAiCompatEndpoint(params.env, params.provider);
 
-  const timeoutMs = params.provider === 'groq' ? 8000 : 15000;
+  const timeoutMs =
+    params.provider === 'groq' || params.provider === 'cerebras'
+      ? 8000
+      : params.provider === 'cloudflare' || params.provider === 'openrouter'
+        ? 12000
+        : 15000;
   const controller = new AbortController();
   const connectTimer = setTimeout(() => {
     controller.abort(new Error(`408 ${params.provider.toUpperCase()} zaman aşımı (${timeoutMs}ms)`));
@@ -944,6 +1449,7 @@ async function* streamOpenAiCompat(params: {
       headers: {
         Authorization: `Bearer ${key}`,
         'Content-Type': 'application/json',
+        ...(extraHeaders ?? {}),
       },
       signal: controller.signal,
       body: JSON.stringify({
@@ -1106,25 +1612,22 @@ async function* streamGeminiInteractions(params: {
 
 async function generateOpenAiCompatText(params: {
   env: PagesEnv;
-  provider: 'groq' | 'openai';
+  provider: OpenAiCompatProvider;
   model: string;
   systemInstruction: string;
   userPrompt: string;
 }): Promise<string> {
-  const key =
-    params.provider === 'groq'
-      ? params.env.GROQ_API_KEY?.trim()
-      : params.env.OPENAI_API_KEY?.trim();
-  const url =
-    params.provider === 'groq'
-      ? 'https://api.groq.com/openai/v1/chat/completions'
-      : 'https://api.openai.com/v1/chat/completions';
-  if (!key) throw new Error(`401 ${params.provider.toUpperCase()}_API_KEY tanımlı değil.`);
+  const {url, key, extraHeaders} = resolveOpenAiCompatEndpoint(params.env, params.provider);
 
-  const timeoutMs = params.provider === 'groq' ? 16000 : 25000;
+  const timeoutMs =
+    params.provider === 'groq' || params.provider === 'cerebras' ? 16000 : 25000;
   const res = await fetch(url, {
     method: 'POST',
-    headers: {Authorization: `Bearer ${key}`, 'Content-Type': 'application/json'},
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+      ...(extraHeaders ?? {}),
+    },
     signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
       model: params.model,
@@ -1175,14 +1678,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   // Public pool status works even if D1 isn't bound yet
   if (pathname === '/api/pool/status') {
     if (method !== 'GET') return methodNotAllowed(pathname, 'GET, OPTIONS', method);
+    const dailyCaps = await loadDailyCaps(env);
     return jsonResponse({
       ok: true,
-      hasApiKey: providers.gemini || providers.groq || providers.openai,
+      hasApiKey: hasAnyConfiguredProvider(providers),
       providers,
+      dailyCaps,
       storageMode: d1Source === 'missing' ? 'memory' : 'd1',
       d1Source,
       backend: 'cloudflare-pages-function',
-      models: getPoolSnapshot(env),
+      models: getPoolSnapshot(env, dailyCaps),
       timestamp: Date.now(),
     });
   }
@@ -1234,10 +1739,19 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
   }
 
+  // Protect cookie-authenticated mutations against CSRF
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    if (!verifyCsrfOrigin(request)) {
+      return jsonResponse({error: 'Geçersiz istek kaynağı (CSRF koruması).'}, 403);
+    }
+  }
+
   // From here on, verify D1 is actually configured on Cloudflare Pages
   if (
     pathname.startsWith('/api/auth/') ||
     pathname.startsWith('/api/admin/') ||
+    pathname === '/api/star-pop' ||
+    pathname === '/api/star-pop/status' ||
     pathname === '/api/pool/reset' ||
     pathname === '/api/chat/stream' ||
     pathname === '/api/chat' ||
@@ -1263,6 +1777,15 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     if (pathname === '/api/auth/register') {
       if (method !== 'POST') return methodNotAllowed(pathname, 'POST, OPTIONS', method);
       const ip = extractClientIp(request);
+      const rate = checkRateLimit(`register:${ip}`, 8, 15 * 60_000);
+      if (!rate.allowed) {
+        return jsonResponse(
+          {error: `Çok fazla kayıt denemesi. Lütfen ${rate.retryAfterSec} saniye sonra tekrar deneyin.`},
+          429,
+          {'Retry-After': String(rate.retryAfterSec)}
+        );
+      }
+
       const ipBan = await checkActiveIpBan(env, ip);
       if (ipBan) {
         return jsonResponse(
@@ -1275,8 +1798,12 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         );
       }
 
-      const body = await readJsonBody<{username?: unknown; password?: unknown}>(request);
+      const body = await readJsonBody<{username?: unknown; password?: unknown; email?: unknown}>(request);
       const username = normalizeUsername(body.username);
+      const email =
+        typeof body.email === 'string' && body.email.trim() && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email.trim())
+          ? body.email.trim().slice(0, 120).toLowerCase()
+          : null;
       const uErr = validateUsername(username);
       if (uErr) return jsonResponse({error: uErr}, 400);
       const pErr = validatePassword(body.password);
@@ -1302,14 +1829,37 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           : 'user';
 
       const now = Date.now();
+      let bonusGranted = true;
+      if (role !== 'admin') {
+        if (ip === 'unknown') {
+          bonusGranted = false;
+        } else {
+          const bonusRows = await d1Query<{cnt: number}>(
+            env,
+            `SELECT COUNT(*) as cnt FROM users
+             WHERE (signup_ip = ? OR (signup_ip IS NULL AND last_ip = ?))
+               AND signup_bonus_granted = 1
+               AND created_at >= ?`,
+            [ip, ip, now - SIGNUP_BONUS_WINDOW_MS]
+          );
+          bonusGranted = Number(bonusRows[0]?.cnt ?? 0) < SIGNUP_BONUS_MAX_PER_IP;
+        }
+      }
+
       const userId = crypto.randomUUID();
       const passwordHash = await hashPassword(body.password as string);
 
       const newUser: DbUser = {
         id: userId,
         username,
+        email,
         password_hash: passwordHash,
         role,
+        coins: bonusGranted ? STARTING_COINS : 0,
+        last_star_at: null,
+        star_streak: 0,
+        signup_ip: ip,
+        signup_bonus_granted: bonusGranted ? 1 : 0,
         created_at: now,
         last_login_at: now,
         last_ip: ip,
@@ -1320,13 +1870,21 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       await d1Query(
         env,
-        `INSERT INTO users (id, username, password_hash, role, created_at, last_login_at, last_ip, is_banned, ban_until, ban_reason)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO users (
+          id, username, email, password_hash, role, coins, last_star_at, star_streak,
+          signup_ip, signup_bonus_granted, created_at, last_login_at, last_ip, is_banned, ban_until, ban_reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           newUser.id,
           newUser.username,
+          newUser.email,
           newUser.password_hash,
           newUser.role,
+          newUser.coins,
+          newUser.last_star_at,
+          newUser.star_streak,
+          newUser.signup_ip,
+          newUser.signup_bonus_granted,
           newUser.created_at,
           newUser.last_login_at,
           newUser.last_ip,
@@ -1345,7 +1903,14 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       );
 
       return jsonResponse(
-        {ok: true, token, user: sanitizePublicUser(newUser), storageMode: 'd1', d1Source},
+        {
+          ok: true,
+          token,
+          user: sanitizePublicUser(newUser),
+          signupBonusGranted: bonusGranted,
+          storageMode: 'd1',
+          d1Source,
+        },
         201,
         {'Set-Cookie': buildSessionCookieHeader(token, request)}
       );
@@ -1355,6 +1920,14 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     if (pathname === '/api/auth/login') {
       if (method !== 'POST') return methodNotAllowed(pathname, 'POST, OPTIONS', method);
       const ip = extractClientIp(request);
+      const rate = checkRateLimit(`login:${ip}`, 20, 10 * 60_000);
+      if (!rate.allowed) {
+        return jsonResponse(
+          {error: `Çok fazla giriş denemesi. Lütfen ${rate.retryAfterSec} saniye sonra tekrar deneyin.`},
+          429,
+          {'Retry-After': String(rate.retryAfterSec)}
+        );
+      }
       const ipBan = await checkActiveIpBan(env, ip);
       if (ipBan) {
         return jsonResponse({error: 'IP adresiniz engellendi.', banned: true, ban: ipBan}, 403);
@@ -1462,6 +2035,142 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         ]);
       }
       return jsonResponse({ok: true}, 200, {'Set-Cookie': buildSessionCookieHeader(null, request)});
+    }
+
+    // GET /api/star-pop/status
+    if (pathname === '/api/star-pop/status') {
+      if (method !== 'GET') return methodNotAllowed(pathname, 'GET, OPTIONS', method);
+      const auth = await authenticateRequest(request, env);
+      if (!auth.ok) {
+        return jsonResponse({error: auth.error, banned: Boolean(auth.ban), ban: auth.ban}, auth.status);
+      }
+      const history = await listStarHistory(env, auth.user.id, 20);
+      const serverNow = Date.now();
+      const nextAvailableAt =
+        auth.user.last_star_at !== null ? auth.user.last_star_at + STAR_COOLDOWN_MS : 0;
+
+      return jsonResponse({
+        ok: true,
+        coins: auth.user.coins,
+        lastStarAt: auth.user.last_star_at ?? 0,
+        starStreak: auth.user.star_streak,
+        serverNow,
+        nextAvailableAt,
+        canOpen: serverNow >= nextAvailableAt,
+        history: history.map((h) => ({
+          id: h.id,
+          rarity: h.rarity,
+          name: h.name,
+          coins: h.coins,
+          streakBonus: h.streak_bonus,
+          openedAt: h.opened_at,
+        })),
+      });
+    }
+
+    // POST /api/star-pop
+    if (pathname === '/api/star-pop') {
+      if (method !== 'POST') return methodNotAllowed(pathname, 'POST, OPTIONS', method);
+      const auth = await authenticateRequest(request, env);
+      if (!auth.ok) {
+        return jsonResponse({error: auth.error, banned: Boolean(auth.ban), ban: auth.ban}, auth.status);
+      }
+      const rate = checkRateLimit(`star:${auth.user.id}`, 10, 60_000);
+      if (!rate.allowed) {
+        return jsonResponse(
+          {error: `Çok hızlı istek gönderildi. ${rate.retryAfterSec} saniye bekleyin.`},
+          429,
+          {'Retry-After': String(rate.retryAfterSec)}
+        );
+      }
+
+      const now = Date.now();
+      const eligibleBefore = now - STAR_COOLDOWN_MS;
+      if (auth.user.last_star_at !== null && auth.user.last_star_at > eligibleBefore) {
+        return jsonResponse(
+          {
+            error: 'Bugünkü yıldız hakkını zaten kullandın. 24 saat dolunca tekrar dene.',
+            code: 'STAR_COOLDOWN',
+            coins: auth.user.coins,
+            lastStarAt: auth.user.last_star_at,
+            remainingMs: Math.max(0, auth.user.last_star_at + STAR_COOLDOWN_MS - now),
+            serverNow: now,
+          },
+          429
+        );
+      }
+
+      const loot = rollCosmicLootServer();
+      const continuedStreak =
+        auth.user.last_star_at !== null && now - auth.user.last_star_at <= STAR_STREAK_WINDOW_MS
+          ? auth.user.star_streak + 1
+          : 1;
+      const streakBonus = Math.min(5, Math.floor(continuedStreak / 3));
+      const totalAward = roundCoins(loot.coins + streakBonus);
+
+      const updated = await d1Query<{coins: number; last_star_at: number; star_streak: number}>(
+        env,
+        `UPDATE users
+         SET coins = ROUND(coins + ?, 1),
+             last_star_at = ?,
+             star_streak = ?
+         WHERE id = ? AND (last_star_at IS NULL OR last_star_at <= ?)
+         RETURNING coins, last_star_at, star_streak`,
+        [totalAward, now, continuedStreak, auth.user.id, eligibleBefore]
+      );
+
+      if (updated.length === 0) {
+        const freshRows = await d1Query<DbUser>(env, 'SELECT * FROM users WHERE id = ? LIMIT 1', [
+          auth.user.id,
+        ]);
+        const fresh = freshRows[0] ? normalizeUserRow(freshRows[0]) : auth.user;
+        const last = fresh.last_star_at ?? now;
+        return jsonResponse(
+          {
+            error: 'Bugünkü yıldız hakkını zaten kullandın. 24 saat dolunca tekrar dene.',
+            code: 'STAR_COOLDOWN',
+            coins: fresh.coins,
+            lastStarAt: fresh.last_star_at ?? 0,
+            remainingMs: Math.max(0, last + STAR_COOLDOWN_MS - now),
+            serverNow: now,
+          },
+          429
+        );
+      }
+
+      const dropId = crypto.randomUUID();
+      await d1Query(
+        env,
+        `INSERT INTO star_history (id, user_id, rarity, name, coins, streak_bonus, opened_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [dropId, auth.user.id, loot.rarity, loot.name, loot.coins, streakBonus, now]
+      );
+      const history = await listStarHistory(env, auth.user.id, 20);
+      return jsonResponse({
+        ok: true,
+        coins: roundCoins(Number(updated[0].coins)),
+        lastStarAt: Number(updated[0].last_star_at),
+        starStreak: Number(updated[0].star_streak),
+        streakBonus,
+        totalCoinsAwarded: totalAward,
+        serverNow: now,
+        drop: {
+          id: dropId,
+          rarity: loot.rarity,
+          name: loot.name,
+          coins: loot.coins,
+          streakBonus,
+          openedAt: now,
+        },
+        history: history.map((h) => ({
+          id: h.id,
+          rarity: h.rarity,
+          name: h.name,
+          coins: h.coins,
+          streakBonus: h.streak_bonus,
+          openedAt: h.opened_at,
+        })),
+      });
     }
 
     // GET /api/admin/overview
@@ -1591,6 +2300,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       const cleanIp = typeof body.ip === 'string' ? body.ip.trim() : '';
       if (cleanIp) {
+        if (!isValidIpAddress(cleanIp)) {
+          return jsonResponse({error: 'Geçersiz IP adresi formatı.'}, 400);
+        }
         await d1Query(
           env,
           `INSERT INTO ip_bans (ip, username, ban_until, ban_reason, created_at, created_by)
@@ -1670,7 +2382,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return jsonResponse({error: auth.error, banned: Boolean(auth.ban), ban: auth.ban}, auth.status);
       }
       statsMap.clear();
-      return jsonResponse({ok: true, providers, models: getPoolSnapshot(env)});
+      const dailyCaps = await loadDailyCaps(env);
+      return jsonResponse({ok: true, providers, dailyCaps, models: getPoolSnapshot(env, dailyCaps)});
     }
 
     // POST /api/chat/stream & /api/chat
@@ -1680,7 +2393,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (!auth.ok) {
         return jsonResponse({error: auth.error, banned: Boolean(auth.ban), ban: auth.ban}, auth.status);
       }
-      if (!providers.gemini && !providers.groq && !providers.openai) {
+      if (!hasAnyConfiguredProvider(providers)) {
         return jsonResponse(
           {
             error:
@@ -1705,15 +2418,64 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return jsonResponse({error: 'Gönderilecek mesaj bulunamadı.'}, 400);
       }
 
-      const lastUserMsg = messages[messages.length - 1];
+      const rate = checkRateLimit(`chat:${auth.user.id}`, 30, 60_000);
+      if (!rate.allowed) {
+        return jsonResponse(
+          {error: `Çok sık mesaj gönderildi. Lütfen ${rate.retryAfterSec} saniye bekleyin.`},
+          429,
+          {'Retry-After': String(rate.retryAfterSec)}
+        );
+      }
+
+      const safeMessages: IncomingMessage[] = messages.slice(-30).map((m) => ({
+        role: m?.role === 'assistant' ? 'assistant' : 'user',
+        content: typeof m?.content === 'string' ? m.content.slice(0, 12_000) : '',
+        attachments: Array.isArray(m?.attachments)
+          ? m.attachments
+              .slice(0, 4)
+              .filter((a) => a && typeof a.data === 'string' && typeof a.mimeType === 'string')
+          : undefined,
+      }));
+      const safeSystemInstruction =
+        typeof body.systemInstruction === 'string' ? body.systemInstruction.slice(0, 2000) : undefined;
+
+      const lastUserMsg = safeMessages[safeMessages.length - 1];
       const useWebSearch = Boolean(body.useWebSearch);
       const useUrlContext = extractUrls(lastUserMsg?.content || '').length > 0;
-      const hasImageAttachment = messages.some(
+      const hasImageAttachment = safeMessages.some(
         (m) =>
           m.role === 'user' &&
           Array.isArray(m.attachments) &&
           m.attachments.some((a) => a?.data && a?.mimeType?.startsWith('image/'))
       );
+
+      // Server-side atomic balance check & deduction BEFORE calling any AI API
+      const chatCost = computeServerChatCost({
+        preferredOrder: body.preferredOrder,
+        pinnedModelId: body.pinnedModelId,
+        strictOrder: body.strictOrder,
+        useWebSearch,
+        hasImageAttachment,
+      });
+      const deduction = await tryDeductCoins(env, auth.user.id, chatCost);
+      if (!deduction.ok) {
+        return jsonResponse(
+          {
+            error: `Yetersiz kredi! Bu işlem için ${chatCost} Coin gerekiyor (mevcut: ${deduction.coins.toFixed(1)} Coin). Günlük Yıldız Patlat ile kredi kazanabilirsin.`,
+            code: 'INSUFFICIENT_COINS',
+            coins: deduction.coins,
+            required: chatCost,
+          },
+          403
+        );
+      }
+      let remainingCoins = deduction.coins;
+      let refunded = false;
+      const safeRefundOnce = async () => {
+        if (refunded) return;
+        refunded = true;
+        remainingCoins = await refundCoins(env, auth.user.id, chatCost).catch(() => remainingCoins);
+      };
 
       if (lastUserMsg?.role === 'user' && lastUserMsg.content?.trim()) {
         context.waitUntil(
@@ -1744,8 +2506,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         hasImageAttachment,
         Boolean(body.strictOrder)
       );
-      const effectiveSystem = body.systemInstruction?.trim()
-        ? `${DEFAULT_SYSTEM_INSTRUCTION}\n\nEk Kullanıcı Talimatı:\n${body.systemInstruction.trim()}`
+      const effectiveSystem = safeSystemInstruction?.trim()
+        ? `${DEFAULT_SYSTEM_INSTRUCTION}\n\nEk Kullanıcı Talimatı:\n${safeSystemInstruction.trim()}`
         : DEFAULT_SYSTEM_INSTRUCTION;
 
       const {readable, writable} = new TransformStream<Uint8Array, Uint8Array>();
@@ -1764,6 +2526,34 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         try {
           for (let i = 0; i < candidates.length; i++) {
             const candidate = candidates[i];
+            if (candidate.provider === 'openai') {
+              const cap = await tryConsumeProviderDailyQuota(
+                env,
+                'openai',
+                getOpenAiDailyLimit(env)
+              ).catch(() => ({
+                allowed: false,
+                used: getOpenAiDailyLimit(env),
+                limit: getOpenAiDailyLimit(env),
+                dayUtc: getUtcDayKey(),
+              }));
+              if (!cap.allowed) {
+                lastError = new Error(
+                  `OpenAI günlük istek limiti doldu (${cap.used}/${cap.limit}).`
+                );
+                if (i < candidates.length - 1) {
+                  switchedFrom.push(candidate.label);
+                  await sendEvent('model_switch', {
+                    from: candidate.id,
+                    fromLabel: candidate.label,
+                    reason: 'Günlük ücretli limit doldu',
+                    nextLabel: candidates[i + 1].label,
+                  });
+                }
+                continue;
+              }
+            }
+
             const startTime = Date.now();
             ensureStats(candidate.id).requests += 1;
 
@@ -1776,7 +2566,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
               totalCandidates: candidates.length,
               switchedFrom: switchedFrom.length > 0 ? switchedFrom : undefined,
               searchEnabled: useWebSearch && candidate.supportsSearch,
-              urlContextEnabled: useUrlContext && candidate.provider === 'gemini',
+              urlContextEnabled:
+                useUrlContext && candidate.provider === 'gemini' && candidate.supportsSearch,
+              coins: remainingCoins,
             });
 
             let emittedAnyText = false;
@@ -1790,9 +2582,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
                   env,
                   model: candidate.id,
                   systemInstruction: effectiveSystem,
-                  messages,
+                  messages: safeMessages,
                   useWebSearch: useWebSearch && candidate.supportsSearch,
-                  useUrlContext,
+                  useUrlContext: useUrlContext && candidate.supportsSearch,
                   defaultThinkingLevel: candidate.defaultThinkingLevel,
                 })) {
                   if (item.type === 'text') {
@@ -1810,7 +2602,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
                   provider: candidate.provider,
                   model: candidate.id,
                   systemInstruction: effectiveSystem,
-                  messages,
+                  messages: safeMessages,
                   includeVision: candidate.supportsVision,
                 })) {
                   emittedAnyText = true;
@@ -1857,7 +2649,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
                 tier: candidate.tier,
                 latencyMs: st.lastLatencyMs,
                 switchedFrom: switchedFrom.length > 0 ? switchedFrom : undefined,
-                pool: getPoolSnapshot(env),
+                pool: getPoolSnapshot(env, await loadDailyCaps(env)),
+                coins: remainingCoins,
               });
               succeeded = true;
               break;
@@ -1873,7 +2666,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
               if (emittedAnyText) {
                 await sendEvent('error', {
                   message: formatFriendlyError(err),
-                  pool: getPoolSnapshot(env),
+                  pool: getPoolSnapshot(env, await loadDailyCaps(env)),
+                  coins: remainingCoins,
                 });
                 succeeded = true;
                 break;
@@ -1895,9 +2689,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           }
 
           if (!succeeded) {
+            await safeRefundOnce();
             await sendEvent('error', {
               message: formatFriendlyError(lastError),
-              pool: getPoolSnapshot(env),
+              pool: getPoolSnapshot(env, await loadDailyCaps(env)),
+              coins: remainingCoins,
             });
           }
         } finally {
@@ -1913,6 +2709,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           'Content-Type': 'text/event-stream; charset=utf-8',
           Connection: 'keep-alive',
           'X-Accel-Buffering': 'no',
+          'X-Burak-Remaining-Coins': String(remainingCoins),
+          'Access-Control-Expose-Headers': 'X-Burak-Remaining-Coins',
         }),
       });
     }
@@ -1924,7 +2722,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (!auth.ok) {
         return jsonResponse({error: auth.error, banned: Boolean(auth.ban), ban: auth.ban}, auth.status);
       }
-      if (!providers.gemini && !providers.groq && !providers.openai) {
+      if (!hasAnyConfiguredProvider(providers)) {
         return jsonResponse({error: 'Sunucuda tanımlı model API anahtarı yok.'}, 500);
       }
       const body = await readJsonBody<{
@@ -1936,6 +2734,29 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return jsonResponse({error: 'Lütfen oluşturulacak web sitesini tarif et.'}, 400);
       }
 
+      const rate = checkRateLimit(`builder:${auth.user.id}`, 10, 60_000);
+      if (!rate.allowed) {
+        return jsonResponse(
+          {error: `Çok sık web sitesi üretimi isteği. Lütfen ${rate.retryAfterSec} saniye bekleyin.`},
+          429,
+          {'Retry-After': String(rate.retryAfterSec)}
+        );
+      }
+
+      const deduction = await tryDeductCoins(env, auth.user.id, COIN_COSTS.builder);
+      if (!deduction.ok) {
+        return jsonResponse(
+          {
+            error: `Yetersiz kredi! Web Oluşturucu için ${COIN_COSTS.builder} Coin gerekiyor (mevcut: ${deduction.coins.toFixed(1)} Coin).`,
+            code: 'INSUFFICIENT_COINS',
+            coins: deduction.coins,
+            required: COIN_COSTS.builder,
+          },
+          403
+        );
+      }
+      const safePrompt = body.prompt.trim().slice(0, 4000);
+
       const builderSystem = `Sen dünya standartlarında bir kıdemli frontend tasarımcısı ve yazılım mühendisisin.
 Görevin, kullanıcının isteğine göre TEK DOSYALIK, eksiksiz, responsive, çarpıcı ve hatasız bir HTML5 web sayfası üretmek.
 Kurallar:
@@ -1945,13 +2766,32 @@ Kurallar:
 - Tüm metinleri kullanıcı hangi dilde istediyse o dilde (varsayılan Türkçe) yaz.`;
 
       const userInput = body.currentHtml?.trim()
-        ? `Mevcut HTML kodunu şu kullanıcı talimatına göre geliştir ve eksiksiz güncel HTML'i döndür:\n\nTalimat: ${body.prompt.trim()}\n\nMevcut HTML:\n${body.currentHtml.slice(0, 32000)}`
-        : `Şu web sitesini sıfırdan tasarla ve kodla:\n\n${body.prompt.trim()}`;
+        ? `Mevcut HTML kodunu şu kullanıcı talimatına göre geliştir ve eksiksiz güncel HTML'i döndür:\n\nTalimat: ${safePrompt}\n\nMevcut HTML:\n${body.currentHtml.slice(0, 32000)}`
+        : `Şu web sitesini sıfırdan tasarla ve kodla:\n\n${safePrompt}`;
 
       const candidates = getOrderedCandidates(env, body.preferredOrder, null, true);
       let lastError: unknown = null;
 
       for (const candidate of candidates) {
+        if (candidate.provider === 'openai') {
+          const cap = await tryConsumeProviderDailyQuota(
+            env,
+            'openai',
+            getOpenAiDailyLimit(env)
+          ).catch(() => ({
+            allowed: false,
+            used: getOpenAiDailyLimit(env),
+            limit: getOpenAiDailyLimit(env),
+            dayUtc: getUtcDayKey(),
+          }));
+          if (!cap.allowed) {
+            lastError = new Error(
+              `OpenAI günlük istek limiti doldu (${cap.used}/${cap.limit}).`
+            );
+            continue;
+          }
+        }
+
         const startTime = Date.now();
         ensureStats(candidate.id).requests += 1;
         try {
@@ -1964,7 +2804,7 @@ Kurallar:
               messages: [{role: 'user', content: userInput}],
               useWebSearch: false,
               useUrlContext: false,
-              defaultThinkingLevel: candidate.defaultThinkingLevel ?? 'low',
+              defaultThinkingLevel: candidate.defaultThinkingLevel,
             })) {
               if (item.type === 'text') html += item.text;
             }
@@ -1994,7 +2834,8 @@ Kurallar:
             label: candidate.label,
             provider: candidate.provider,
             latencyMs: st.lastLatencyMs,
-            pool: getPoolSnapshot(env),
+            coins: deduction.coins,
+            pool: getPoolSnapshot(env, await loadDailyCaps(env)),
           });
         } catch (err) {
           lastError = err;
@@ -2004,7 +2845,17 @@ Kurallar:
         }
       }
 
-      return jsonResponse({error: formatFriendlyError(lastError), pool: getPoolSnapshot(env)}, 502);
+      const refundedCoins = await refundCoins(env, auth.user.id, COIN_COSTS.builder).catch(
+        () => deduction.coins
+      );
+      return jsonResponse(
+        {
+          error: formatFriendlyError(lastError),
+          coins: refundedCoins,
+          pool: getPoolSnapshot(env, await loadDailyCaps(env)),
+        },
+        502
+      );
     }
 
     // POST /api/image/generate — Binary stream responses (CF 128 MB RAM safe) + img2img fallback
@@ -2025,9 +2876,51 @@ Kurallar:
         return jsonResponse({error: 'Lütfen oluşturulacak görseli tarif et.'}, 400);
       }
 
+      const rate = checkRateLimit(`image:${auth.user.id}`, 8, 60_000);
+      if (!rate.allowed) {
+        return jsonResponse(
+          {error: `Çok sık görsel üretimi isteği. Lütfen ${rate.retryAfterSec} saniye bekleyin.`},
+          429,
+          {'Retry-After': String(rate.retryAfterSec)}
+        );
+      }
+
       const cleanBase64 = (raw: string): string => {
         const idx = raw.indexOf('base64,');
         return (idx >= 0 ? raw.slice(idx + 7) : raw).replace(/\s+/g, '');
+      };
+
+      const hasSourceImage = Boolean(body.sourceImage?.data && body.sourceImage?.mimeType);
+      if (hasSourceImage) {
+        if (!isAllowedImageMime(body.sourceImage!.mimeType)) {
+          return jsonResponse(
+            {error: 'Desteklenmeyen kaynak görsel türü (JPEG, PNG veya WEBP olmalı).'},
+            400
+          );
+        }
+        if (cleanBase64(body.sourceImage!.data).length > 5_600_000) {
+          return jsonResponse({error: 'Kaynak görsel boyutu çok büyük (maks. 4 MB).'}, 400);
+        }
+      }
+
+      // Atomic balance check & deduction BEFORE calling any image generation provider
+      const deduction = await tryDeductCoins(env, auth.user.id, COIN_COSTS.image);
+      if (!deduction.ok) {
+        return jsonResponse(
+          {
+            error: `Yetersiz kredi! Görsel üretimi için ${COIN_COSTS.image} Coin gerekiyor (mevcut: ${deduction.coins.toFixed(1)} Coin).`,
+            code: 'INSUFFICIENT_COINS',
+            coins: deduction.coins,
+            required: COIN_COSTS.image,
+          },
+          403
+        );
+      }
+      const refundAndJson = async (error: string, status: number): Promise<Response> => {
+        const refundedCoins = await refundCoins(env, auth.user.id, COIN_COSTS.image).catch(
+          () => deduction.coins
+        );
+        return jsonResponse({error, coins: refundedCoins}, status);
       };
 
       const base64ToBytes = (b64: string): Uint8Array<ArrayBuffer> => {
@@ -2051,8 +2944,9 @@ Kurallar:
           'X-Burak-Image-Model': meta.model,
           'X-Burak-Image-Model-Label': encodeURIComponent(meta.modelLabel),
           'X-Burak-Aspect-Ratio': meta.aspectRatio,
+          'X-Burak-Remaining-Coins': String(deduction.coins),
           'Access-Control-Expose-Headers':
-            'X-Burak-Image-Model, X-Burak-Image-Model-Label, X-Burak-Aspect-Ratio, X-Burak-Switched-From',
+            'X-Burak-Image-Model, X-Burak-Image-Model-Label, X-Burak-Aspect-Ratio, X-Burak-Switched-From, X-Burak-Remaining-Coins',
         };
         if (meta.switchedFrom) {
           extra['X-Burak-Switched-From'] = encodeURIComponent(meta.switchedFrom);
@@ -2075,14 +2969,15 @@ Kurallar:
       const allowedRatios = new Set(['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']);
       const safeRatio = body.aspectRatio && allowedRatios.has(body.aspectRatio) ? body.aspectRatio : '1:1';
       const requestedModel = body.model || 'auto';
-      const finalPrompt = body.stylePreset?.trim()
-        ? `${body.prompt.trim()}. Style: ${body.stylePreset.trim()}. High quality, crisp details, professional composition.`
-        : body.prompt.trim();
+      const safePrompt = body.prompt.trim().slice(0, 2000);
+      const safeStyle = body.stylePreset?.trim().slice(0, 400);
+      const finalPrompt = safeStyle
+        ? `${safePrompt}. Style: ${safeStyle}. High quality, crisp details, professional composition.`
+        : safePrompt;
 
       const wantsGemini =
         requestedModel === 'gemini-3.1-flash-lite-image' ||
         requestedModel === 'gemini-nano-banana-3';
-      const hasSourceImage = Boolean(body.sourceImage?.data && body.sourceImage?.mimeType);
       let geminiFailReason: string | undefined;
 
       if (hasSourceImage || wantsGemini) {
@@ -2097,7 +2992,10 @@ Kurallar:
                 {
                   type: 'image',
                   data: cleanBase64(body.sourceImage!.data),
-                  mime_type: body.sourceImage!.mimeType,
+                  mime_type:
+                    body.sourceImage!.mimeType === 'image/jpg'
+                      ? 'image/jpeg'
+                      : body.sourceImage!.mimeType,
                 },
                 {type: 'text', text: finalPrompt},
               ]
@@ -2126,13 +3024,10 @@ Kurallar:
                   ? 'Gemini (ücretli/Pro kota)'
                   : 'Gemini Görsel';
               if (wantsGemini && !hasSourceImage) {
-                return jsonResponse(
-                  {
-                    error:
-                      info.isRateLimit || info.isAuthError
-                        ? 'Gemini görsel modelleri yalnızca ücretli/Pro API anahtarında çalışır. Otomatik (FLUX.1 Schnell → Pollinations) motorunu seçebilirsin.'
-                        : `Görsel üretilemedi: ${text.slice(0, 180)}`,
-                  },
+                return refundAndJson(
+                  info.isRateLimit || info.isAuthError
+                    ? 'Gemini görsel modelleri yalnızca ücretli/Pro API anahtarında çalışır. Otomatik (FLUX.1 Schnell → Pollinations) motorunu seçebilirsin.'
+                    : `Görsel üretilemedi: ${text.slice(0, 180)}`,
                   info.status === 429 || info.status === 403 ? info.status : 502
                 );
               }
@@ -2162,11 +3057,8 @@ Kurallar:
             geminiFailReason = 'Gemini Görsel hatası';
           }
         } else if (wantsGemini && !hasSourceImage) {
-          return jsonResponse(
-            {
-              error:
-                'Gemini Görsel modeli için ücretli/Pro GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.',
-            },
+          return refundAndJson(
+            'Gemini Görsel modeli için ücretli/Pro GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.',
             400
           );
         } else {
@@ -2213,12 +3105,10 @@ Kurallar:
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               const isAccessDenied = msg.includes('403') || msg.toLowerCase().includes('not allowed');
-              return jsonResponse(
-                {
-                  error: isAccessDenied
-                    ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
-                    : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
-                },
+              return refundAndJson(
+                isAccessDenied
+                  ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
+                  : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
                 isAccessDenied ? 403 : 502
               );
             }
@@ -2267,22 +3157,17 @@ Kurallar:
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               const isAccessDenied = msg.includes('403') || msg.toLowerCase().includes('not allowed');
-              return jsonResponse(
-                {
-                  error: isAccessDenied
-                    ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
-                    : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
-                },
+              return refundAndJson(
+                isAccessDenied
+                  ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
+                  : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
                 isAccessDenied ? 403 : 502
               );
             }
           }
 
-          return jsonResponse(
-            {
-              error:
-                'Referans görsel düzenleme ücretsiz Gemini anahtarında kapalıdır; ücretli/Pro GEMINI_API_KEY veya Cloudflare Workers AI (AI binding / API token) gerekiyor.',
-            },
+          return refundAndJson(
+            'Referans görsel düzenleme ücretsiz Gemini anahtarında kapalıdır; ücretli/Pro GEMINI_API_KEY veya Cloudflare Workers AI (AI binding / API token) gerekiyor.',
             429
           );
         }
@@ -2395,10 +3280,8 @@ Kurallar:
         });
       } catch (err) {
         const pMsg = err instanceof Error ? err.message : String(err);
-        return jsonResponse(
-          {
-            error: `Görsel üretilemedi: ${lastErrMsg ? `${lastErrMsg} · ` : ''}${pMsg}`.slice(0, 220),
-          },
+        return refundAndJson(
+          `Görsel üretilemedi: ${lastErrMsg ? `${lastErrMsg} · ` : ''}${pMsg}`.slice(0, 220),
           502
         );
       }
@@ -2411,6 +3294,15 @@ Kurallar:
       if (!auth.ok) {
         return jsonResponse({error: auth.error, banned: Boolean(auth.ban), ban: auth.ban}, auth.status);
       }
+      const rate = checkRateLimit(`voice:${auth.user.id}`, 20, 60_000);
+      if (!rate.allowed) {
+        return jsonResponse(
+          {error: `Çok sık ses çözümleme isteği. Lütfen ${rate.retryAfterSec} saniye bekleyin.`},
+          429,
+          {'Retry-After': String(rate.retryAfterSec)}
+        );
+      }
+
       const groqKey = env.GROQ_API_KEY?.trim();
       if (!groqKey) {
         return jsonResponse({error: 'Groq Whisper için GROQ_API_KEY tanımlı değil.'}, 503);
@@ -2419,6 +3311,9 @@ Kurallar:
       const rawBytes = await request.arrayBuffer();
       if (rawBytes.byteLength < 64) {
         return jsonResponse({error: 'Ses kaydı çok kısa veya boş.'}, 400);
+      }
+      if (rawBytes.byteLength > 10 * 1024 * 1024) {
+        return jsonResponse({error: 'Ses kaydı çok büyük (maks. 10 MB).'}, 413);
       }
 
       const headerMime = (

@@ -26,7 +26,7 @@ interface WebBuilderProps {
   incomingHtml?: string | null;
   onConsumeIncomingHtml: () => void;
   coins: number;
-  onSpendCoins: (amount: number) => boolean;
+  onBalanceChange: (coins: number) => void;
   settings: AppSettings;
   onPoolUpdate: (models: PoolModelSnapshot[]) => void;
   authToken: string;
@@ -47,7 +47,7 @@ export function WebBuilder({
   incomingHtml,
   onConsumeIncomingHtml,
   coins,
-  onSpendCoins,
+  onBalanceChange,
   settings,
   onPoolUpdate,
   authToken,
@@ -112,15 +112,20 @@ export function WebBuilder({
             : DEEP_MODEL_ORDER,
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         html?: string;
         label?: string;
+        coins?: number;
+        code?: string;
         error?: string;
         pool?: PoolModelSnapshot[];
         banned?: boolean;
         ban?: BanInfo;
       };
+      if (typeof data.coins === 'number' && Number.isFinite(data.coins)) {
+        onBalanceChange(data.coins);
+      }
       if (res.status === 403 && data.banned && data.ban) {
         onBanned(data.ban);
         return;
@@ -134,7 +139,6 @@ export function WebBuilder({
         throw new Error(data.error || 'Sayfa oluşturulamadı.');
       }
 
-      onSpendCoins(COIN_COSTS.builder);
       setCurrentHtml(data.html);
       setLastModelLabel(data.label || null);
       setViewMode('preview');

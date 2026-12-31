@@ -1,4 +1,23 @@
-export type ModelProvider = 'gemini' | 'groq' | 'openai';
+export type ModelProvider =
+  | 'gemini'
+  | 'groq'
+  | 'openai'
+  | 'cloudflare'
+  | 'cerebras'
+  | 'openrouter';
+
+export interface ProviderStatuses {
+  gemini: boolean;
+  groq: boolean;
+  openai: boolean;
+  cloudflare: boolean;
+  cerebras: boolean;
+  openrouter: boolean;
+}
+
+export interface DailyCapMap {
+  openai?: {used: number; limit: number; dayUtc?: string};
+}
 
 export interface PoolModelMeta {
   id: string;
@@ -26,13 +45,50 @@ export interface PoolModelStats {
 
 export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
   {
+    id: 'gemma-4-31b-it',
+    label: 'Gemma 4 31B IT',
+    provider: 'gemini',
+    tier: 'Birincil',
+    description: 'Yeni ana model — 256K bağlam, görsel anlama ve günde ~14.4K geniş istek limiti.',
+    qualityRank: 1,
+    limitLabel: 'Birincil · ~14.4K/gün',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: true,
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    provider: 'gemini',
+    tier: 'Birincil',
+    description: 'Hızlı birincil eş — Google Arama, görsel analiz ve yüksek günlük kota.',
+    qualityRank: 2,
+    limitLabel: 'Birincil · Arama',
+    supportsSearch: true,
+    supportsThinking: true,
+    supportsVision: true,
+    defaultThinkingLevel: 'minimal',
+  },
+  {
+    id: 'gemma-4-26b-a4b-it',
+    label: 'Gemma 4 26B MoE',
+    provider: 'gemini',
+    tier: 'Birincil',
+    description: 'Ultra hızlı MoE (A4B) — düşük gecikme, görsel destek ve ~14.4K/gün kota.',
+    qualityRank: 3,
+    limitLabel: 'Hızlı MoE · ~14.4K/gün',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: true,
+  },
+  {
     id: 'qwen/qwen3.8-27b',
     label: 'Qwen 3.8 27B · Groq',
     provider: 'groq',
-    tier: 'Birincil',
-    description: 'Varsayılan ana model — Groq üzerinde yüksek kalite, kodlama ve hızlı yanıt.',
-    qualityRank: 1,
-    limitLabel: 'Varsayılan · Hızlı',
+    tier: 'Yedek',
+    description: 'Güçlü Groq yedeği — kodlama ve günlük sohbet için yüksek hız.',
+    qualityRank: 4,
+    limitLabel: 'Groq Yedek',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
@@ -42,8 +98,8 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'GPT-OSS 120B · Groq',
     provider: 'groq',
     tier: 'Yedek',
-    description: 'Güçlü Groq alternatifi — akıl yürütme ve kodlama için büyük model.',
-    qualityRank: 2,
+    description: 'Büyük Groq alternatifi — akıl yürütme ve kodlama için güçlü yedek.',
+    qualityRank: 5,
     limitLabel: 'Güçlü Groq',
     supportsSearch: false,
     supportsThinking: false,
@@ -55,7 +111,7 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     provider: 'groq',
     tier: 'Yedek',
     description: 'Hızlı Groq yedek modeli — dengeli kalite ve düşük gecikme.',
-    qualityRank: 3,
+    qualityRank: 6,
     limitLabel: 'Yedek · Hızlı',
     supportsSearch: false,
     supportsThinking: false,
@@ -67,33 +123,56 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     provider: 'groq',
     tier: 'Kota Kalkanı',
     description: 'En hızlı Groq modeli — basit sorular ve kesintisiz kota koruması.',
-    qualityRank: 4,
+    qualityRank: 7,
     limitLabel: 'Ultra Hızlı',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: false,
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    provider: 'gemini',
+    id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    label: 'Llama 3.3 70B · Cloudflare',
+    provider: 'cloudflare',
     tier: 'Kota Kalkanı',
-    description: 'Ekonomik görsel analiz ve web arama yedek modeli.',
-    qualityRank: 5,
-    limitLabel: 'Ekonomik Yedek',
-    supportsSearch: true,
-    supportsThinking: true,
-    supportsVision: true,
-    defaultThinkingLevel: 'minimal',
+    description: 'Workers AI metin yedeği — mevcut Cloudflare hesabıyla 10K Nöron/gün ortak havuz.',
+    qualityRank: 8,
+    limitLabel: 'Workers AI · 10K/gün',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
+  },
+  {
+    id: 'qwen-3-32b',
+    label: 'Qwen 3 32B · Cerebras',
+    provider: 'cerebras',
+    tier: 'Yedek',
+    description: 'Opsiyonel ultra hızlı çıkarım — CEREBRAS_API_KEY eklendiğinde devreye girer.',
+    qualityRank: 9,
+    limitLabel: 'Opsiyonel · Hızlı',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
+  },
+  {
+    id: 'openrouter/free',
+    label: 'Free Router · OpenRouter',
+    provider: 'openrouter',
+    tier: 'Kota Kalkanı',
+    description: 'Opsiyonel ücretsiz yönlendirici — OPENROUTER_API_KEY eklendiğinde aktifleşir.',
+    qualityRank: 10,
+    limitLabel: 'Opsiyonel · Ücretsiz',
+    supportsSearch: false,
+    supportsThinking: false,
+    supportsVision: false,
   },
   {
     id: 'gpt-4o-mini',
     label: 'GPT-4o Mini · OpenAI',
     provider: 'openai',
-    tier: 'Kota Kalkanı',
-    description: 'Hızlı, ekonomik ve görsel destekli OpenAI yedek modeli.',
-    qualityRank: 6,
-    limitLabel: 'Geniş Limit',
+    tier: 'Yedek',
+    description: 'Günlük güvenlik limitli ücretli yedek — hızlı ve görsel destekli.',
+    qualityRank: 11,
+    limitLabel: 'Günlük Limitli',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: true,
@@ -103,9 +182,9 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'GPT-4.1 Mini · OpenAI',
     provider: 'openai',
     tier: 'Yedek',
-    description: 'OpenAI dengeli kodlama, metin ve görsel analiz desteği.',
-    qualityRank: 7,
-    limitLabel: 'Dengeli Limit',
+    description: 'Günlük güvenlik limitli ücretli yedek — dengeli kod ve görsel analiz.',
+    qualityRank: 12,
+    limitLabel: 'Günlük Limitli',
     supportsSearch: false,
     supportsThinking: false,
     supportsVision: true,
@@ -115,8 +194,8 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'Gemini Helium',
     provider: 'gemini',
     tier: 'Yedek',
-    description: 'Yüksek model — yalnızca Derin Düşünme veya manuel seçimde kullanılır.',
-    qualityRank: 8,
+    description: 'Yüksek model — yalnızca Derin Düşünme veya Web Oluşturucu için ayrılır.',
+    qualityRank: 13,
     limitLabel: 'Derin · Manuel',
     supportsSearch: true,
     supportsThinking: true,
@@ -128,8 +207,8 @@ export const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
     label: 'Gemini 4 Hydrogen',
     provider: 'gemini',
     tier: 'Yedek',
-    description: 'Yüksek akıl yürütme — yalnızca Derin Düşünme veya manuel seçimde kullanılır.',
-    qualityRank: 9,
+    description: 'Yüksek akıl yürütme — yalnızca Derin Düşünme veya Web Oluşturucu için ayrılır.',
+    qualityRank: 14,
     limitLabel: 'Derin · Manuel',
     supportsSearch: true,
     supportsThinking: true,
@@ -142,15 +221,37 @@ export function isProviderConfigured(provider: ModelProvider): boolean {
   if (provider === 'gemini') return Boolean(process.env.GEMINI_API_KEY?.trim());
   if (provider === 'groq') return Boolean(process.env.GROQ_API_KEY?.trim());
   if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY?.trim());
+  if (provider === 'cloudflare') {
+    return Boolean(
+      process.env.CLOUDFLARE_ACCOUNT_ID?.trim() &&
+        process.env.CLOUDFLARE_API_TOKEN?.trim()
+    );
+  }
+  if (provider === 'cerebras') return Boolean(process.env.CEREBRAS_API_KEY?.trim());
+  if (provider === 'openrouter') return Boolean(process.env.OPENROUTER_API_KEY?.trim());
   return false;
 }
 
-export function getProviderStatuses() {
+export function getProviderStatuses(): ProviderStatuses {
   return {
     gemini: isProviderConfigured('gemini'),
     groq: isProviderConfigured('groq'),
     openai: isProviderConfigured('openai'),
+    cloudflare: isProviderConfigured('cloudflare'),
+    cerebras: isProviderConfigured('cerebras'),
+    openrouter: isProviderConfigured('openrouter'),
   };
+}
+
+export function hasAnyConfiguredProvider(providers: ProviderStatuses): boolean {
+  return Boolean(
+    providers.gemini ||
+      providers.groq ||
+      providers.openai ||
+      providers.cloudflare ||
+      providers.cerebras ||
+      providers.openrouter
+  );
 }
 
 const statsMap = new Map<string, PoolModelStats>();
@@ -176,20 +277,26 @@ for (const model of DEFAULT_POOL_MODELS) {
   ensureStats(model.id);
 }
 
-export function getPoolSnapshot() {
+export function getPoolSnapshot(dailyCaps?: DailyCapMap) {
   const now = Date.now();
   return DEFAULT_POOL_MODELS.map((model) => {
     const s = ensureStats(model.id);
     const configured = isProviderConfigured(model.provider);
     const remainingCooldownSec = Math.max(0, Math.ceil((s.cooldownUntil - now) / 1000));
+    const cap = model.provider === 'openai' ? dailyCaps?.openai : undefined;
+    const dailyCapReached = Boolean(cap && cap.used >= cap.limit);
     const status = !configured
       ? 'unconfigured'
-      : remainingCooldownSec > 0
-        ? 'cooldown'
-        : 'ready';
+      : dailyCapReached
+        ? 'daily_cap'
+        : remainingCooldownSec > 0
+          ? 'cooldown'
+          : 'ready';
     return {
       ...model,
       configured,
+      dailyUsed: cap?.used,
+      dailyLimit: cap?.limit,
       stats: {
         ...s,
         status,
@@ -353,7 +460,6 @@ export function classifyError(err: unknown): {
     lower.includes('timeout') ||
     lower.includes('fetch failed');
 
-  // Fail over across all configured models (Gemini, Groq, OpenAI) before giving up
   const retryable = isRateLimit || isOverloaded || isNotFound || isAuthError || isModelBadRequest;
   const cooldownMs = isRateLimit
     ? 30_000

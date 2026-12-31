@@ -9,7 +9,7 @@ interface LiveSphereModalProps {
   onClose: () => void;
   settings: AppSettings;
   coins?: number;
-  onSpendCoins?: (amount: number) => boolean;
+  onBalanceChange?: (coins: number) => void;
   authToken: string;
   onBanned: (ban: BanInfo) => void;
   onUnauthorized: () => void;
@@ -83,7 +83,7 @@ export function LiveSphereModal({
   onClose,
   settings,
   coins,
-  onSpendCoins,
+  onBalanceChange,
   authToken,
   onBanned,
   onUnauthorized,
@@ -110,7 +110,6 @@ export function LiveSphereModal({
   const analyserRef = useRef<AnalyserNode | null>(null);
   const nextStartTimeRef = useRef(0);
   const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
-  const liveChargedRef = useRef(false);
 
   const recognitionRef = useRef<{stop: () => void} | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -195,7 +194,6 @@ export function LiveSphereModal({
       outputCtxRef.current = null;
     }
     analyserRef.current = null;
-    liveChargedRef.current = false;
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -508,7 +506,7 @@ export function LiveSphereModal({
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(
-        `${proto}//${window.location.host}/live?voice=${encodeURIComponent(voice)}&token=${encodeURIComponent(authToken)}`
+        `${proto}//${window.location.host}/live?voice=${encodeURIComponent(voice)}`
       );
       wsRef.current = ws;
 
@@ -534,23 +532,16 @@ export function LiveSphereModal({
             outputTranscript?: string;
             interrupted?: boolean;
             turnComplete?: boolean;
+            coins?: number;
             error?: string;
             banned?: boolean;
             ban?: BanInfo;
           };
 
+          if (typeof msg.coins === 'number' && Number.isFinite(msg.coins)) {
+            onBalanceChange?.(msg.coins);
+          }
           if (msg.ready) {
-            if (!liveChargedRef.current && onSpendCoins) {
-              const ok = onSpendCoins(COIN_COSTS.voice);
-              if (!ok) {
-                setErrorMsg(`Yetersiz Coin! Sesli sohbet için ${COIN_COSTS.voice} Coin gerekiyor.`);
-                stateRef.current = 'error';
-                setState('error');
-                ws.close();
-                return;
-              }
-              liveChargedRef.current = true;
-            }
             stateRef.current = 'listening';
             setState('listening');
           } else if (msg.inputTranscript) {
@@ -629,19 +620,13 @@ export function LiveSphereModal({
       }
       setState('error');
     }
-  }, [authToken, cleanupConnections, coins, onBanned, onClose, onSpendCoins, stopAllAudio, voice]);
+  }, [cleanupConnections, coins, onBalanceChange, onBanned, onClose, stopAllAudio, voice]);
 
   const askViaPoolVoice = useCallback(
     async (spokenText: string) => {
       if (!spokenText.trim()) return;
-      if (typeof coins === 'number' && coins < COIN_COSTS.voice) {
-        setErrorMsg(`Yetersiz Coin! Sesli yanıt için en az ${COIN_COSTS.voice} Coin gerekiyor.`);
-        stateRef.current = 'error';
-        setState('error');
-        return;
-      }
-      if (onSpendCoins && !onSpendCoins(COIN_COSTS.voice)) {
-        setErrorMsg(`Yetersiz Coin! Sesli yanıt için ${COIN_COSTS.voice} Coin gerekiyor.`);
+      if (typeof coins === 'number' && coins < 0.5) {
+        setErrorMsg('Yetersiz Coin! Sesli yanıt için en az 0.5 Coin gerekiyor.');
         stateRef.current = 'error';
         setState('error');
         return;
@@ -686,9 +671,13 @@ export function LiveSphereModal({
           }
           const errData = (await res.json().catch(() => ({}))) as {
             error?: string;
+            coins?: number;
             banned?: boolean;
             ban?: BanInfo;
           };
+          if (typeof errData.coins === 'number' && Number.isFinite(errData.coins)) {
+            onBalanceChange?.(errData.coins);
+          }
           if (res.status === 403 && errData.banned && errData.ban) {
             cleanupConnections();
             onClose();
@@ -702,6 +691,12 @@ export function LiveSphereModal({
             return;
           }
           throw new Error(errData.error || 'Ses yanıtı alınamadı.');
+        }
+
+        const headerCoinsRaw = res.headers.get('X-Burak-Remaining-Coins');
+        const headerCoins = headerCoinsRaw !== null ? Number(headerCoinsRaw) : NaN;
+        if (Number.isFinite(headerCoins) && headerCoins >= 0) {
+          onBalanceChange?.(headerCoins);
         }
 
         const reader = res.body.getReader();
@@ -721,7 +716,14 @@ export function LiveSphereModal({
             if (line.startsWith('event:')) currentEvent = line.slice(6).trim();
             else if (line.startsWith('data:')) {
               try {
-                const payload = JSON.parse(line.slice(5).trim()) as {text?: string; message?: string};
+                const payload = JSON.parse(line.slice(5).trim()) as {
+                  text?: string;
+                  message?: string;
+                  coins?: number;
+                };
+                if (typeof payload.coins === 'number' && Number.isFinite(payload.coins)) {
+                  onBalanceChange?.(payload.coins);
+                }
                 if (currentEvent === 'delta' && payload.text) {
                   fullText += payload.text;
                   setAssistantTranscript(fullText);
@@ -764,7 +766,7 @@ export function LiveSphereModal({
         setState('error');
       }
     },
-    [authToken, cleanupConnections, coins, onBanned, onClose, onSpendCoins, onUnauthorized]
+    [authToken, cleanupConnections, coins, onBalanceChange, onBanned, onClose, onUnauthorized]
   );
 
   const startBrowserSpeechFallback = useCallback(() => {

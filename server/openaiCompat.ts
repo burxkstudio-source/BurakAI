@@ -10,11 +10,50 @@ export interface OpenAiIncomingMessage {
   }>;
 }
 
-function getEndpointAndKey(provider: ModelProvider): {url: string; key: string} {
+export type OpenAiCompatProvider =
+  | 'groq'
+  | 'openai'
+  | 'cloudflare'
+  | 'cerebras'
+  | 'openrouter';
+
+function getEndpointAndKey(provider: ModelProvider): {
+  url: string;
+  key: string;
+  extraHeaders?: Record<string, string>;
+} {
   if (provider === 'groq') {
     const key = process.env.GROQ_API_KEY?.trim() || '';
     if (!key) throw new Error('401 GROQ_API_KEY tanımlı değil.');
     return {url: 'https://api.groq.com/openai/v1/chat/completions', key};
+  }
+  if (provider === 'cloudflare') {
+    const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || '';
+    const key = process.env.CLOUDFLARE_API_TOKEN?.trim() || '';
+    if (!accountId || !key) {
+      throw new Error('401 CLOUDFLARE_ACCOUNT_ID veya CLOUDFLARE_API_TOKEN tanımlı değil.');
+    }
+    return {
+      url: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/v1/chat/completions`,
+      key,
+    };
+  }
+  if (provider === 'cerebras') {
+    const key = process.env.CEREBRAS_API_KEY?.trim() || '';
+    if (!key) throw new Error('401 CEREBRAS_API_KEY tanımlı değil.');
+    return {url: 'https://api.cerebras.ai/v1/chat/completions', key};
+  }
+  if (provider === 'openrouter') {
+    const key = process.env.OPENROUTER_API_KEY?.trim() || '';
+    if (!key) throw new Error('401 OPENROUTER_API_KEY tanımlı değil.');
+    return {
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      key,
+      extraHeaders: {
+        'HTTP-Referer': process.env.APP_URL?.trim() || 'https://burakai.pages.dev',
+        'X-Title': 'burakai-rebuilded',
+      },
+    };
   }
   const key = process.env.OPENAI_API_KEY?.trim() || '';
   if (!key) throw new Error('401 OPENAI_API_KEY tanımlı değil.');
@@ -30,7 +69,7 @@ function buildMessages(
     {role: 'system', content: systemInstruction},
   ];
 
-  const recent = messages.slice(-16);
+  const recent = messages.slice(-12);
   recent.forEach((msg, idx) => {
     const attachImages =
       includeVision &&
@@ -65,16 +104,21 @@ function buildMessages(
 }
 
 export async function* streamOpenAiCompat(params: {
-  provider: 'groq' | 'openai';
+  provider: OpenAiCompatProvider;
   model: string;
   systemInstruction: string;
   messages: OpenAiIncomingMessage[];
   includeVision: boolean;
   signal?: AbortSignal;
 }): AsyncGenerator<string, void, unknown> {
-  const {url, key} = getEndpointAndKey(params.provider);
+  const {url, key, extraHeaders} = getEndpointAndKey(params.provider);
   const controller = new AbortController();
-  const timeoutMs = params.provider === 'groq' ? 8000 : 15000;
+  const timeoutMs =
+    params.provider === 'groq' || params.provider === 'cerebras'
+      ? 8000
+      : params.provider === 'cloudflare' || params.provider === 'openrouter'
+        ? 12000
+        : 15000;
   const connectTimer = setTimeout(() => {
     controller.abort(new Error(`408 ${params.provider.toUpperCase()} zaman aşımı (${timeoutMs}ms)`));
   }, timeoutMs);
@@ -96,6 +140,7 @@ export async function* streamOpenAiCompat(params: {
       headers: {
         Authorization: `Bearer ${key}`,
         'Content-Type': 'application/json',
+        ...(extraHeaders ?? {}),
       },
       signal: controller.signal,
       body: JSON.stringify({
@@ -154,18 +199,20 @@ export async function* streamOpenAiCompat(params: {
 }
 
 export async function generateOpenAiCompatText(params: {
-  provider: 'groq' | 'openai';
+  provider: OpenAiCompatProvider;
   model: string;
   systemInstruction: string;
   userPrompt: string;
 }): Promise<string> {
-  const {url, key} = getEndpointAndKey(params.provider);
-  const timeoutMs = params.provider === 'groq' ? 16000 : 25000;
+  const {url, key, extraHeaders} = getEndpointAndKey(params.provider);
+  const timeoutMs =
+    params.provider === 'groq' || params.provider === 'cerebras' ? 16000 : 25000;
   const res = await fetch(url, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
+      ...(extraHeaders ?? {}),
     },
     signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({

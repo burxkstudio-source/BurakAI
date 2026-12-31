@@ -612,7 +612,7 @@ export function ModelPowerSlider({
                   ? 'text-sky-950/85'
                   : 'text-slate-700/75 hover:text-slate-950'
               }`}
-              title="Standart · Qwen 27B & OSS-120B (1 Coin)"
+              title="Standart · Gemma 4 31B & Flash Lite (0.5 Coin)"
             >
               <Sparkles className="h-3.5 w-3.5 shrink-0" />
               <span>Standart</span>
@@ -629,7 +629,7 @@ export function ModelPowerSlider({
                   ? 'text-white drop-shadow-[0_1px_2px_rgba(8,51,68,0.45)]'
                   : 'text-cyan-950/75 hover:text-cyan-900'
               }`}
-              title="MAX Hız · Allam 2 7B & OSS-20B (0.5 Coin)"
+              title="MAX Hız · Gemma 4 26B MoE & hızlı Groq (0.5 Coin)"
             >
               <span>Hızlı</span>
               <Zap className="h-3.5 w-3.5 shrink-0" />

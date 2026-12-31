@@ -75,11 +75,31 @@ export function MarkdownMessage({content, streaming, onOpenHtmlPreview}: Markdow
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
-          a: ({href, children}) => (
-            <a href={href} target="_blank" rel="noopener noreferrer">
-              {children}
-            </a>
-          ),
+          a: ({href, children}) => {
+            const raw = (href || '').trim();
+            const isRelative = raw.startsWith('#') || (raw.startsWith('/') && !raw.startsWith('//'));
+            let safeHref: string | null = isRelative ? raw : null;
+            if (!safeHref && raw) {
+              try {
+                const parsed = new URL(raw);
+                if (
+                  parsed.protocol === 'http:' ||
+                  parsed.protocol === 'https:' ||
+                  parsed.protocol === 'mailto:'
+                ) {
+                  safeHref = parsed.toString();
+                }
+              } catch {
+                safeHref = null;
+              }
+            }
+            if (!safeHref) return <span className="underline decoration-slate-300">{children}</span>;
+            return (
+              <a href={safeHref} target="_blank" rel="noopener noreferrer">
+                {children}
+              </a>
+            );
+          },
           code: ({className, children, ...props}) => {
             const isBlock = Boolean(className) || String(children).includes('\n');
             if (isBlock) {

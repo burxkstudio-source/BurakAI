@@ -8,18 +8,16 @@ import type {
   Conversation,
   NavSection,
   PoolModelSnapshot,
+  ProviderStatuses,
   UserProfile,
 } from './types';
-import {DEFAULT_PROFILE, DEFAULT_SETTINGS, STARTING_COINS} from './types';
+import {DEFAULT_PROFILE, DEFAULT_SETTINGS} from './types';
 import {
   clearAuthSession,
-  loadAuthSession,
-  loadCoins,
   loadConversations,
   loadProfile,
   loadSettings,
-  saveAuthSession,
-  saveCoins,
+  purgeLegacyKeys,
   saveConversations,
   saveProfile,
   saveSettings,
@@ -82,16 +80,16 @@ const SECTION_META: Record<NavSection, {title: string; subtitle: string}> = {
 
 const FALLBACK_POOL: PoolModelSnapshot[] = [
   {
-    id: 'qwen/qwen3.8-27b',
-    label: 'Qwen 3.8 27B · Groq',
-    provider: 'groq',
+    id: 'gemma-4-31b-it',
+    label: 'Gemma 4 31B IT',
+    provider: 'gemini',
     tier: 'Birincil',
-    description: 'Varsayılan ana model — Groq üzerinde yüksek kalite, kodlama ve hızlı yanıt.',
+    description: 'Yeni ana model — 256K bağlam, görsel anlama ve günde ~14.4K geniş istek limiti.',
     qualityRank: 1,
-    limitLabel: 'Varsayılan · Hızlı',
+    limitLabel: 'Birincil · ~14.4K/gün',
     supportsSearch: false,
     supportsThinking: false,
-    supportsVision: false,
+    supportsVision: true,
     stats: {
       requests: 0,
       successes: 0,
@@ -105,16 +103,16 @@ const FALLBACK_POOL: PoolModelSnapshot[] = [
     },
   },
   {
-    id: 'openai/gpt-oss-120b',
-    label: 'GPT-OSS 120B · Groq',
-    provider: 'groq',
-    tier: 'Yedek',
-    description: 'Güçlü Groq alternatifi — akıl yürütme ve kodlama için büyük model.',
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    provider: 'gemini',
+    tier: 'Birincil',
+    description: 'Hızlı birincil eş — Google Arama, görsel analiz ve yüksek günlük kota.',
     qualityRank: 2,
-    limitLabel: 'Güçlü Groq',
-    supportsSearch: false,
-    supportsThinking: false,
-    supportsVision: false,
+    limitLabel: 'Birincil · Arama',
+    supportsSearch: true,
+    supportsThinking: true,
+    supportsVision: true,
     stats: {
       requests: 0,
       successes: 0,
@@ -128,16 +126,16 @@ const FALLBACK_POOL: PoolModelSnapshot[] = [
     },
   },
   {
-    id: 'allam-2-7b',
-    label: 'ALLaM 2 7B · Groq',
-    provider: 'groq',
-    tier: 'Kota Kalkanı',
-    description: 'En hızlı Groq modeli — basit sorular ve kesintisiz kota koruması.',
-    qualityRank: 4,
-    limitLabel: 'Ultra Hızlı',
+    id: 'gemma-4-26b-a4b-it',
+    label: 'Gemma 4 26B MoE',
+    provider: 'gemini',
+    tier: 'Birincil',
+    description: 'Ultra hızlı MoE (A4B) — düşük gecikme, görsel destek ve ~14.4K/gün kota.',
+    qualityRank: 3,
+    limitLabel: 'Hızlı MoE · ~14.4K/gün',
     supportsSearch: false,
     supportsThinking: false,
-    supportsVision: false,
+    supportsVision: true,
     stats: {
       requests: 0,
       successes: 0,
@@ -161,7 +159,7 @@ export default function App() {
 
   const [conversations, setConversations] = useState<Conversation[]>(() => loadConversations());
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
-  const [coins, setCoins] = useState<number>(() => loadCoins());
+  const [coins, setCoins] = useState<number>(0);
   const [coinBump, setCoinBump] = useState(false);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -174,17 +172,19 @@ export default function App() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
 
-  const [initialSession] = useState(() => loadAuthSession());
-  const [authToken, setAuthToken] = useState<string>(() => initialSession?.token ?? '');
-  const [authUser, setAuthUser] = useState<AuthUser | null>(() => initialSession?.user ?? null);
+  const [authToken, setAuthToken] = useState<string>('');
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [activeBan, setActiveBan] = useState<BanInfo | null>(null);
   const [needsFirstAdmin, setNeedsFirstAdmin] = useState(false);
   const [storageMode, setStorageMode] = useState<'d1' | 'memory'>('memory');
-  const [providers, setProviders] = useState<{gemini: boolean; groq: boolean; openai: boolean}>({
+  const [providers, setProviders] = useState<ProviderStatuses>({
     gemini: false,
     groq: false,
     openai: false,
+    cloudflare: false,
+    cerebras: false,
+    openrouter: false,
   });
 
   const pushNotification = useCallback(
@@ -229,7 +229,10 @@ export default function App() {
   }, [conversations]);
 
   useEffect(() => {
-    saveCoins(coins);
+    purgeLegacyKeys();
+  }, []);
+
+  useEffect(() => {
     setCoinBump(true);
     const t = window.setTimeout(() => setCoinBump(false), 380);
     return () => window.clearTimeout(t);
@@ -252,7 +255,7 @@ export default function App() {
         banned?: boolean;
         ban?: BanInfo | null;
         needsFirstAdmin?: boolean;
-        providers?: {gemini: boolean; groq: boolean; openai: boolean};
+        providers?: ProviderStatuses;
       };
       if (data.storageMode) setStorageMode(data.storageMode);
       if (typeof data.needsFirstAdmin === 'boolean') setNeedsFirstAdmin(data.needsFirstAdmin);
@@ -272,11 +275,11 @@ export default function App() {
 
   const fetchPoolStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/pool/status');
+      const res = await fetch('/api/pool/status', {credentials: 'include'});
       if (!res.ok) return;
       const data = (await res.json()) as {
         models?: PoolModelSnapshot[];
-        providers?: {gemini: boolean; groq: boolean; openai: boolean};
+        providers?: ProviderStatuses;
         storageMode?: 'd1' | 'memory';
       };
       if (Array.isArray(data.models) && data.models.length > 0) {
@@ -330,11 +333,12 @@ export default function App() {
   }, [authToken, fetchAuthStatus]);
 
   const resetPool = useCallback(async () => {
-    if (!authToken) return;
+    if (!authUser) return;
     try {
       const res = await fetch('/api/pool/reset', {
         method: 'POST',
-        headers: {Authorization: `Bearer ${authToken}`},
+        credentials: 'include',
+        headers: authToken ? {Authorization: `Bearer ${authToken}`} : undefined,
       });
       if (res.status === 401) {
         handleUnauthorized();
@@ -355,20 +359,15 @@ export default function App() {
     } catch {
       // ignore
     }
-  }, [authToken, handleBanned, handleUnauthorized]);
+  }, [authToken, authUser, handleBanned, handleUnauthorized]);
 
   useEffect(() => {
     let cancelled = false;
 
     const verifyExistingSession = async () => {
       try {
-        const headers: Record<string, string> = {};
-        if (initialSession?.token) {
-          headers.Authorization = `Bearer ${initialSession.token}`;
-        }
         const res = await fetch('/api/auth/me', {
           credentials: 'include',
-          headers,
         });
         if (cancelled) return;
 
@@ -377,7 +376,7 @@ export default function App() {
           user?: AuthUser;
           token?: string;
           storageMode?: 'd1' | 'memory';
-          providers?: {gemini: boolean; groq: boolean; openai: boolean};
+          providers?: ProviderStatuses;
           needsFirstAdmin?: boolean;
           banned?: boolean;
           ban?: BanInfo | null;
@@ -387,26 +386,25 @@ export default function App() {
         if (data.providers) setProviders(data.providers);
         if (typeof data.needsFirstAdmin === 'boolean') setNeedsFirstAdmin(data.needsFirstAdmin);
 
-        if (res.ok) {
-          const resolvedToken = data.token || initialSession?.token || '';
-          if (data.user && resolvedToken) {
-            setAuthToken(resolvedToken);
-            setAuthUser(data.user);
-            setActiveBan(null);
-            saveAuthSession(resolvedToken, data.user);
-          }
+        if (res.ok && data.user) {
+          setAuthToken(data.token || '');
+          setAuthUser(data.user);
+          setCoins(typeof data.user.coins === 'number' && Number.isFinite(data.user.coins) ? data.user.coins : 0);
+          setActiveBan(null);
         } else if (res.status === 401) {
           clearAuthSession();
           setAuthToken('');
           setAuthUser(null);
+          setCoins(0);
         } else if (res.status === 403 && data.banned && data.ban) {
           clearAuthSession();
           setActiveBan(data.ban);
           setAuthToken('');
           setAuthUser(null);
+          setCoins(0);
         }
       } catch {
-        // Network error / offline: keep cached local session active
+        // Network error / offline: leave auth checking finished cleanly
       } finally {
         if (!cancelled) setAuthChecking(false);
       }
@@ -418,7 +416,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [fetchPoolStatus, initialSession]);
+  }, [fetchPoolStatus]);
 
   const activeConversation = conversations.find((c) => c.id === activeConversationId) ?? null;
 
@@ -459,22 +457,12 @@ export default function App() {
     []
   );
 
-  const handleSpendCoins = useCallback(
-    (amount: number): boolean => {
-      if (coins < amount) return false;
-      setCoins((prev) => Math.max(0, Math.round((prev - amount) * 10) / 10));
-      return true;
-    },
-    [coins]
-  );
-
-  const handleEarnCoins = useCallback(
-    (amount: number) => {
-      setCoins((prev) => Math.round((prev + amount) * 10) / 10);
-      pushNotification(`+${amount} Coin eklendi`, 'Günlük yıldız ödülü hesabına işlendi.', 'success');
-    },
-    [pushNotification]
-  );
+  const handleBalanceChange = useCallback((nextCoins: number) => {
+    if (!Number.isFinite(nextCoins)) return;
+    const safeCoins = Math.max(0, Math.round(nextCoins * 10) / 10);
+    setCoins(safeCoins);
+    setAuthUser((prev) => (prev ? {...prev, coins: safeCoins} : prev));
+  }, []);
 
   const handleUpdateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({...prev, ...patch}));
@@ -493,10 +481,9 @@ export default function App() {
   const handleResetAllData = useCallback(() => {
     setConversations([]);
     setActiveConversationId(null);
-    setCoins(STARTING_COINS);
     setSettings(DEFAULT_SETTINGS);
     setProfile(DEFAULT_PROFILE);
-    pushNotification('Yerel veriler sıfırlandı', `Başlangıç bakiyesi ${STARTING_COINS} Coin olarak ayarlandı.`, 'info');
+    pushNotification('Yerel veriler sıfırlandı', 'Sohbetler ve tercihler temizlendi; sunucu Coin bakiyen korundu.', 'info');
   }, [pushNotification]);
 
   const headerInfo = SECTION_META[activeSection];
@@ -522,7 +509,7 @@ export default function App() {
     );
   }
 
-  if (!authUser || !authToken) {
+  if (!authUser) {
     return (
       <div className="relative h-[100dvh] w-full overflow-hidden bg-[#F8FAFD] text-slate-900">
         {showSplash && <SplashScreen onDone={() => setShowSplash(false)} />}
@@ -542,19 +529,27 @@ export default function App() {
             needsFirstAdmin={needsFirstAdmin}
             storageMode={storageMode}
             onAuthenticated={(token, user) => {
-              saveAuthSession(token, user);
               setAuthToken(token);
               setAuthUser(user);
+              setCoins(typeof user.coins === 'number' && Number.isFinite(user.coins) ? user.coins : 0);
               setActiveBan(null);
               setNeedsFirstAdmin(false);
               fetchPoolStatus();
-              pushNotification(
-                `Hoş geldin, @${user.username}`,
-                user.role === 'admin'
-                  ? 'Yönetici (admin) erişimin aktif.'
-                  : 'burakai-rebuilded oturumun açıldı.',
-                'success'
-              );
+              if (user.signupBonusGranted === false) {
+                pushNotification(
+                  `Hoş geldin, @${user.username}`,
+                  'Aynı IP adresinden son 24 saatte başlangıç kredisi verildiği için bu hesap 0 Coin ile başlatıldı.',
+                  'info'
+                );
+              } else {
+                pushNotification(
+                  `Hoş geldin, @${user.username}`,
+                  user.role === 'admin'
+                    ? 'Yönetici (admin) erişimin aktif.'
+                    : 'burakai-rebuilded oturumun açıldı.',
+                  'success'
+                );
+              }
             }}
             onBanned={handleBanned}
           />
@@ -668,7 +663,7 @@ export default function App() {
                 conversation={activeConversation}
                 onUpdateMessages={handleUpdateMessages}
                 coins={coins}
-                onSpendCoins={handleSpendCoins}
+                onBalanceChange={handleBalanceChange}
                 settings={settings}
                 onUpdateSettings={handleUpdateSettings}
                 poolModels={poolModels}
@@ -685,7 +680,15 @@ export default function App() {
 
             <Suspense fallback={<ViewLoadingFallback />}>
               {activeSection === 'game' && (
-                <StarPopGame onEarnCoins={handleEarnCoins} soundEnabled={settings.soundEnabled} />
+                <StarPopGame
+                  coins={coins}
+                  onBalanceChange={handleBalanceChange}
+                  soundEnabled={settings.soundEnabled}
+                  authToken={authToken}
+                  onBanned={handleBanned}
+                  onUnauthorized={handleUnauthorized}
+                  onNotify={pushNotification}
+                />
               )}
 
               {activeSection === 'studio' && (
@@ -693,7 +696,7 @@ export default function App() {
                   seedPrompt={seedPrompt}
                   onConsumeSeedPrompt={() => setSeedPrompt('')}
                   coins={coins}
-                  onSpendCoins={handleSpendCoins}
+                  onBalanceChange={handleBalanceChange}
                   authToken={authToken}
                   onBanned={handleBanned}
                   onUnauthorized={handleUnauthorized}
@@ -707,7 +710,7 @@ export default function App() {
                   incomingHtml={incomingBuilderHtml}
                   onConsumeIncomingHtml={() => setIncomingBuilderHtml(null)}
                   coins={coins}
-                  onSpendCoins={handleSpendCoins}
+                  onBalanceChange={handleBalanceChange}
                   settings={settings}
                   onPoolUpdate={setPoolModels}
                   authToken={authToken}
@@ -758,7 +761,7 @@ export default function App() {
             onClose={() => setLiveSphereOpen(false)}
             settings={settings}
             coins={coins}
-            onSpendCoins={handleSpendCoins}
+            onBalanceChange={handleBalanceChange}
             authToken={authToken}
             onBanned={handleBanned}
             onUnauthorized={handleUnauthorized}
