@@ -107,9 +107,9 @@ export function Sidebar({
           />
           <div className="flex flex-col leading-none">
             <span className="font-display text-[15.5px] font-bold tracking-[-0.03em] text-slate-900">
-              burakai
+              Burakai
               <span className="bg-gradient-to-r from-sky-600 to-violet-600 bg-clip-text text-transparent">
-                -rebuilded
+                -Rebuilt
               </span>
             </span>
             <span className="mt-1 text-[11px] font-medium text-slate-400">

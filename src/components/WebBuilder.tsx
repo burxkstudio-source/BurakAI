@@ -416,7 +416,7 @@ export function WebBuilder({
           ) : viewMode === 'preview' ? (
             <div className="flex flex-1 justify-center bg-slate-100/80 p-2">
               <iframe
-                title="burakai-rebuilded Web Önizleme"
+                title="Burakai-Rebuilt Web Önizleme"
                 srcDoc={currentHtml}
                 sandbox="allow-scripts allow-forms"
                 style={{width: iframeWidth, transition: 'width 260ms cubic-bezier(0.16,1,0.3,1)'}}

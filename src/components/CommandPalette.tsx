@@ -51,7 +51,7 @@ export function CommandPalette({
         : []),
       {id: 'settings', label: 'Ayarlar & Model Havuzu', hint: 'Tercihler', icon: Settings, run: () => onNavigate('settings')},
       {id: 'download', label: 'Uygulamayı İndir', hint: 'Android, PC & Apple', icon: Download, run: () => onNavigate('download')},
-      {id: 'splash', label: 'Açılış Animasyonunu Oynat', hint: 'burakai-rebuilded', icon: Play, run: onReplaySplash},
+      {id: 'splash', label: 'Açılış Animasyonunu Oynat', hint: 'Burakai-Rebuilt', icon: Play, run: onReplaySplash},
     ],
     [onNewChat, onOpenLiveSphere, onNavigate, onReplaySplash, isAdmin]
   );

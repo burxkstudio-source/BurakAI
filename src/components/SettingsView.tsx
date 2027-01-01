@@ -87,7 +87,7 @@ export function SettingsView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `burakai-rebuilded-sohbetler-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `Burakai-Rebuilt-sohbetler-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -328,7 +328,7 @@ export function SettingsView({
                 Özel Sistem Talimatı (Kişilik)
               </h3>
               <p className="text-[12.5px] text-slate-500">
-                burakai-rebuilded yanıt tarzını özelleştirebilirsin.
+                Burakai-Rebuilt yanıt tarzını özelleştirebilirsin.
               </p>
               <textarea
                 value={settings.systemInstruction}
@@ -380,7 +380,7 @@ export function SettingsView({
                   Açılış Animasyonu
                 </div>
                 <div className="text-[12px] text-slate-500">
-                  burakai-rebuilded açılış animasyonunu tekrar izle
+                  Burakai-Rebuilt açılış animasyonunu tekrar izle
                 </div>
               </div>
               <button

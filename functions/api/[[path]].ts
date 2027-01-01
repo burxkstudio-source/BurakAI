@@ -475,7 +475,7 @@ const DEFAULT_POOL_MODELS: PoolModelMeta[] = [
   },
 ];
 
-const DEFAULT_SYSTEM_INSTRUCTION = `Sen burakai-rebuilded'sın — Burak Eren Kısa'nın sıfırdan yenileyerek geliştirdiği modern, hızlı, zeki ve samimi Türkçe yapay zeka çalışma alanı asistanısın.
+const DEFAULT_SYSTEM_INSTRUCTION = `Sen Burakai-Rebuilt'sın — Burak Eren Kısa'nın sıfırdan yenileyerek geliştirdiği modern, hızlı, zeki ve samimi Türkçe yapay zeka çalışma alanı asistanısın.
 - Varsayılan olarak kullanıcının dilinde (Türkçe) doğal, akıcı ve net yanıtlar ver.
 - Kod yazarken temiz, modern ve hatasız çözümler sun; Markdown ve kod bloklarını özenle biçimlendir.
 - Gereksiz giriş cümlelerinden kaçın, doğrudan faydalı ve etkileyici yanıt ver.
@@ -1451,7 +1451,7 @@ function resolveOpenAiCompatEndpoint(
       key,
       extraHeaders: {
         'HTTP-Referer': 'https://burakai.pages.dev',
-        'X-Title': 'burakai-rebuilded',
+        'X-Title': 'Burakai-Rebuilt',
       },
     };
   }

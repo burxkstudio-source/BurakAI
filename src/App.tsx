@@ -69,7 +69,7 @@ function ViewLoadingFallback() {
 }
 
 const SECTION_META: Record<NavSection, {title: string; subtitle: string}> = {
-  chat: {title: 'Burakai-Rebuilded', subtitle: 'Akıllı model havuzu aktif'},
+  chat: {title: 'Burakai-Rebuilt', subtitle: 'Akıllı model havuzu aktif'},
   game: {title: 'Yıldız Patlat', subtitle: 'Günlük kozmik yıldız ve Coin'},
   studio: {title: 'Resim Stüdyosu', subtitle: 'Görsel üretim ve düzenleme'},
   builder: {title: 'Web Oluşturucu', subtitle: 'Canlı HTML & Tailwind stüdyosu'},
@@ -546,7 +546,7 @@ export default function App() {
                   `Hoş geldin, @${user.username}`,
                   user.role === 'admin'
                     ? 'Yönetici (admin) erişimin aktif.'
-                    : 'burakai-rebuilded oturumun açıldı.',
+                    : 'Burakai-Rebuilt oturumun açıldı.',
                   'success'
                 );
               }

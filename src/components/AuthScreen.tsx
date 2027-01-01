@@ -132,9 +132,9 @@ export function AuthScreen({
           </div>
 
           <h1 className="font-display text-[26px] font-extrabold tracking-[-0.035em] text-slate-900">
-            burakai
+            Burakai
             <span className="bg-gradient-to-r from-sky-600 to-violet-600 bg-clip-text text-transparent">
-              -rebuilded
+              -Rebuilt
             </span>
           </h1>
           <p className="mt-1.5 text-[13.5px] text-slate-500">

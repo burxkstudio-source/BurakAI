@@ -14,8 +14,8 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         manifest: {
           id: '/',
-          name: 'burakai-rebuilded',
-          short_name: 'burakai',
+          name: 'Burakai-Rebuilt',
+          short_name: 'Burakai',
           description:
             'Akıllı model havuzu, Neural Chat, Canlı Küre, Resim Stüdyosu ve Web Oluşturucu.',
           theme_color: '#FFFFFF',

@@ -200,7 +200,7 @@ async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunctio
   });
 }
 
-const DEFAULT_SYSTEM_INSTRUCTION = `Sen burakai-rebuilded'sın — Burak Eren Kısa'nın sıfırdan yenileyerek geliştirdiği modern, hızlı, zeki ve samimi Türkçe yapay zeka çalışma alanı asistanısın.
+const DEFAULT_SYSTEM_INSTRUCTION = `Sen Burakai-Rebuilt'sın — Burak Eren Kısa'nın sıfırdan yenileyerek geliştirdiği modern, hızlı, zeki ve samimi Türkçe yapay zeka çalışma alanı asistanısın.
 - Varsayılan olarak kullanıcının dilinde (Türkçe) doğal, akıcı ve net yanıtlar ver.
 - Kod yazarken temiz, modern ve hatasız çözümler sun; Markdown ve kod bloklarını özenle biçimlendir.
 - Gereksiz giriş cümlelerinden kaçın, doğrudan faydalı ve etkileyici yanıt ver.
@@ -2115,7 +2115,7 @@ wss.on('connection', async (clientWs, request) => {
           voiceConfig: {prebuiltVoiceConfig: {voiceName}},
         },
         systemInstruction:
-          'Sen BurakAI Canlı Küre sesli asistanısın. Kısa, doğal, enerjik ve samimi Türkçe yanıtlar ver. Kullanıcı konuşmayı kestiğinde hemen dur ve onu dinle.',
+          'Sen Burakai-Rebuilt Canlı Küre sesli asistanısın. Kısa, doğal, enerjik ve samimi Türkçe yanıtlar ver. Kullanıcı konuşmayı kestiğinde hemen dur ve onu dinle.',
       },
       callbacks: {
         onmessage: (message: LiveServerMessage) => {
@@ -2220,12 +2220,12 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `BurakAI server running on http://localhost:${PORT} (storage=${getStorageMode()}, providers=${JSON.stringify(getProviderStatuses())})`
+      `Burakai-Rebuilt server running on http://localhost:${PORT} (storage=${getStorageMode()}, providers=${JSON.stringify(getProviderStatuses())})`
     );
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start BurakAI server:', err);
+  console.error('Failed to start Burakai-Rebuilt server:', err);
   process.exit(1);
 });

@@ -1,5 +1,5 @@
 /**
- * burakai-rebuilded İndirme Bağlantıları
+ * Burakai-Rebuilt İndirme Bağlantıları
  * ------------------------------------------------------------------
  * Android (.apk) ve PC (.exe / .msi) indirme linklerini aşağıya
  * doğrudan yapıştırabilirsin. Boş bırakıldığında indirme sayfasında

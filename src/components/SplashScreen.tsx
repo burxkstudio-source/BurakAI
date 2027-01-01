@@ -37,7 +37,7 @@ export function SplashScreen({onDone}: SplashScreenProps) {
     <div
       onClick={skip}
       role="status"
-      aria-label="burakai-rebuilded açılıyor"
+      aria-label="Burakai-Rebuilt açılıyor"
       className={`fixed inset-0 z-[120] flex flex-col items-center justify-center bg-gradient-to-br from-[#FFFFFF] via-[#F4F8FF] to-[#F3F0FF] px-6 select-none cursor-pointer ${
         exiting ? 'splash-exit pointer-events-none' : ''
       }`}
@@ -149,9 +149,9 @@ export function SplashScreen({onDone}: SplashScreenProps) {
 
         {/* Animated Brand Wordmark */}
         <h1 className="splash-text-rise mt-5 font-display text-[clamp(2.1rem,6.2vw,3.3rem)] font-extrabold tracking-[-0.045em] text-slate-900">
-          burakai
+          Burakai
           <span className="bg-gradient-to-r from-sky-500 via-blue-600 to-violet-600 bg-clip-text text-transparent">
-            -rebuilded
+            -Rebuilt
           </span>
         </h1>
         <p className="splash-sub-rise mt-2 text-[13.5px] font-medium tracking-[0.02em] text-slate-500">

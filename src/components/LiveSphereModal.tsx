@@ -1074,7 +1074,7 @@ export function LiveSphereModal({
     connecting: 'Küre bağlanıyor...',
     listening: 'Seni dinliyorum...',
     thinking: 'Düşünüyorum...',
-    speaking: 'burakai-rebuilded konuşuyor',
+    speaking: 'Burakai-Rebuilt konuşuyor',
     error: 'Bağlantı uyarısı',
   };
 

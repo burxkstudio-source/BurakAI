@@ -816,7 +816,7 @@ export function NeuralChat({
               className="text-shimmer font-display text-[clamp(2.45rem,5.4vw,4.25rem)] font-extrabold leading-[1.04] tracking-[-0.04em]"
               style={{textWrap: 'balance'}}
             >
-              burakai-rebuilded
+              Burakai-Rebuilt
             </h1>
             <p className="mt-4 max-w-xl text-[15.5px] leading-relaxed text-slate-600">
               Buz mavisi cam estetiği ve akıllı model havuzu ile kesintisiz sohbet et, güncel web
@@ -919,7 +919,7 @@ export function NeuralChat({
                       <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-slate-500">
                         <span className="inline-flex items-center gap-1.5 font-semibold text-sky-700">
                           <span className="h-1.5 w-1.5 rounded-full bg-gradient-to-r from-sky-500 to-violet-500" />
-                          {msg.modelLabel || 'burakai-rebuilded'}
+                          {msg.modelLabel || 'Burakai-Rebuilt'}
                         </span>
                         {msg.latencyMs && (
                           <>

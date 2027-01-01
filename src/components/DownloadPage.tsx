@@ -35,7 +35,7 @@ export function DownloadPage() {
               <BrandMark size={42} className="shadow-sm" />
               <div>
                 <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 md:text-3xl">
-                  burakai<span className="text-sky-600">-rebuilded</span> İndir
+                  Burakai<span className="text-sky-600">-Rebuilt</span> İndir
                 </h1>
                 <p className="text-[12.5px] font-medium text-slate-500">
                   Android, Windows PC ve Apple cihazlarda tam ekran deneyim
@@ -212,7 +212,7 @@ export function DownloadPage() {
                 Safari ile Aç
               </h3>
               <p className="mt-1.5 text-[12.5px] leading-relaxed text-slate-600">
-                iPhone veya iPad’inde burakai-rebuilded adresini <strong>Safari</strong> tarayıcısında aç.
+                iPhone veya iPad’inde Burakai-Rebuilt adresini <strong>Safari</strong> tarayıcısında aç.
               </p>
             </div>
 
@@ -258,7 +258,7 @@ export function DownloadPage() {
 
           <p className="mt-5 text-[12px] text-slate-500">
             <strong>Mac (macOS Sonoma+):</strong> Safari üst menüsünden{' '}
-            <em>Dosya → Dock’a Ekle</em> seçeneğini kullanarak burakai-rebuilded’ı masaüstü uygulaması
+            <em>Dosya → Dock’a Ekle</em> seçeneğini kullanarak Burakai-Rebuilt’ı masaüstü uygulaması
             gibi Dock’una sabitleyebilirsin.
           </p>
         </div>

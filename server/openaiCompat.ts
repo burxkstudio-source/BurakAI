@@ -51,7 +51,7 @@ function getEndpointAndKey(provider: ModelProvider): {
       key,
       extraHeaders: {
         'HTTP-Referer': process.env.APP_URL?.trim() || 'https://burakai.pages.dev',
-        'X-Title': 'burakai-rebuilded',
+        'X-Title': 'Burakai-Rebuilt',
       },
     };
   }
