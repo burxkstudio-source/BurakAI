@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Brain, Flame, Sparkles, Zap} from 'lucide-react';
+import {AlertTriangle, Brain, Flame, Sparkles, Zap} from 'lucide-react';
 import {resolveModelMode} from '../lib/modelModes';
 import {playPowerBreakaway, playPowerSnapBack} from '../lib/sounds';
 
@@ -673,6 +673,40 @@ export function ModelPowerSlider({
             )}
           </div>
         </div>
+
+        {!pinnedModelLabel && mode.zone === 'fast' && (
+          <div
+            role="status"
+            className="mt-2 flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1 rounded-xl border border-amber-400/35 bg-amber-50/85 px-2.5 py-1.5 text-[11px] leading-snug text-amber-900"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <span>
+                Bu model sadece basit sohbet içindir. Karmaşık sorular veya tutarlı cevap için{' '}
+                <strong className="font-semibold">Standart</strong> veya{' '}
+                <strong className="font-semibold">Derin</strong> moda geçin.
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 font-semibold">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => commitMode(50, false)}
+                className="underline decoration-amber-500/60 underline-offset-2 transition hover:text-amber-950 disabled:opacity-50"
+              >
+                Standart
+              </button>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => commitMode(0, value !== 0)}
+                className="underline decoration-amber-500/60 underline-offset-2 transition hover:text-amber-950 disabled:opacity-50"
+              >
+                Derin
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </>
   );

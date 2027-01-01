@@ -61,27 +61,50 @@ function getEndpointAndKey(provider: ModelProvider): {
 }
 
 function buildMessages(
+  provider: OpenAiCompatProvider,
   systemInstruction: string,
   messages: OpenAiIncomingMessage[],
   includeVision: boolean
 ) {
-  const out: Array<Record<string, unknown>> = [
-    {role: 'system', content: systemInstruction},
-  ];
+  const isGroq = provider === 'groq';
+  const safeSystem = isGroq ? systemInstruction.slice(0, 1200) : systemInstruction;
+  const maxTurns = isGroq ? 6 : 12;
+  const maxTotalChars = isGroq ? 6500 : 32000;
+  const maxSingleMsgChars = isGroq ? 4500 : 12000;
 
-  const recent = messages.slice(-12);
-  recent.forEach((msg, idx) => {
+  const recent = messages.slice(-maxTurns);
+  const picked: Array<Record<string, unknown>> = [];
+  let usedChars = safeSystem.length;
+
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const msg = recent[i];
+    const isLatest = i === recent.length - 1;
+    const rawText = msg.content || ' ';
+    const budgetLeft = Math.max(0, maxTotalChars - usedChars);
+
+    if (!isLatest && budgetLeft < 200) {
+      break;
+    }
+
+    const allowedForMsg = isLatest
+      ? Math.min(maxSingleMsgChars, Math.max(400, budgetLeft))
+      : Math.min(maxSingleMsgChars, budgetLeft);
+    const trimmedText =
+      rawText.length > allowedForMsg
+        ? `${rawText.slice(0, allowedForMsg)}\n...[kısaltıldı]`
+        : rawText;
+
     const attachImages =
       includeVision &&
       msg.role === 'user' &&
       Array.isArray(msg.attachments) &&
-      idx >= recent.length - 4 &&
+      i >= recent.length - 4 &&
       msg.attachments.some((a) => a?.data && a?.mimeType?.startsWith('image/'));
 
     if (attachImages) {
       const parts: Array<Record<string, unknown>> = [];
-      if (msg.content?.trim()) {
-        parts.push({type: 'text', text: msg.content});
+      if (trimmedText.trim()) {
+        parts.push({type: 'text', text: trimmedText});
       }
       for (const att of msg.attachments ?? []) {
         if (!att?.data || !att?.mimeType?.startsWith('image/')) continue;
@@ -91,16 +114,17 @@ function buildMessages(
           image_url: {url: `data:${mime};base64,${att.data}`},
         });
       }
-      out.push({role: 'user', content: parts});
+      picked.push({role: 'user', content: parts});
     } else {
-      out.push({
+      picked.push({
         role: msg.role === 'assistant' ? 'assistant' : 'user',
-        content: msg.content || ' ',
+        content: trimmedText,
       });
     }
-  });
+    usedChars += trimmedText.length;
+  }
 
-  return out;
+  return [{role: 'system', content: safeSystem}, ...picked.reverse()];
 }
 
 export async function* streamOpenAiCompat(params: {
@@ -133,6 +157,21 @@ export async function* streamOpenAiCompat(params: {
     }
   }
 
+  const requestBody: Record<string, unknown> = {
+    model: params.model,
+    messages: buildMessages(
+      params.provider,
+      params.systemInstruction,
+      params.messages,
+      params.includeVision
+    ),
+    stream: true,
+    temperature: 0.7,
+  };
+  if (params.provider === 'groq') {
+    requestBody.max_tokens = params.model === 'qwen/qwen3.8-27b' ? 900 : 1000;
+  }
+
   let res: globalThis.Response;
   try {
     res = await fetch(url, {
@@ -143,12 +182,7 @@ export async function* streamOpenAiCompat(params: {
         ...(extraHeaders ?? {}),
       },
       signal: controller.signal,
-      body: JSON.stringify({
-        model: params.model,
-        messages: buildMessages(params.systemInstruction, params.messages, params.includeVision),
-        stream: true,
-        temperature: 0.7,
-      }),
+      body: JSON.stringify(requestBody),
     });
   } finally {
     clearTimeout(connectTimer);
@@ -207,6 +241,10 @@ export async function generateOpenAiCompatText(params: {
   const {url, key, extraHeaders} = getEndpointAndKey(params.provider);
   const timeoutMs =
     params.provider === 'groq' || params.provider === 'cerebras' ? 16000 : 25000;
+  const isGroq = params.provider === 'groq';
+  const safeSystem = isGroq ? params.systemInstruction.slice(0, 1500) : params.systemInstruction;
+  const safePrompt = isGroq ? params.userPrompt.slice(0, 9000) : params.userPrompt;
+
   const res = await fetch(url, {
     method: 'POST',
     headers: {
@@ -218,11 +256,12 @@ export async function generateOpenAiCompatText(params: {
     body: JSON.stringify({
       model: params.model,
       messages: [
-        {role: 'system', content: params.systemInstruction},
-        {role: 'user', content: params.userPrompt},
+        {role: 'system', content: safeSystem},
+        {role: 'user', content: safePrompt},
       ],
       stream: false,
       temperature: 0.65,
+      ...(isGroq ? {max_tokens: params.model === 'qwen/qwen3.8-27b' ? 950 : 1500} : {}),
     }),
   });
 

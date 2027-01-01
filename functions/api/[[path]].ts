@@ -29,6 +29,8 @@ export interface PagesEnv {
   OPENAI_DAILY_MAX_REQUESTS?: string;
   CEREBRAS_API_KEY?: string;
   OPENROUTER_API_KEY?: string;
+  NVIDIA_API_KEY?: string;
+  HF_TOKEN?: string;
 }
 
 interface PagesContext {
@@ -1244,6 +1246,9 @@ function classifyError(err: unknown) {
   const statusMatch = raw.match(/\b(400|401|403|404|408|429|500|502|503|504)\b/);
   const status = statusMatch ? Number(statusMatch[1]) : 500;
   const lower = raw.toLowerCase();
+  const isRequestTooLarge =
+    lower.includes('request too large') ||
+    (lower.includes('tokens per minute') && lower.includes('requested'));
   const isRateLimit =
     status === 429 ||
     lower.includes('resource_exhausted') ||
@@ -1279,7 +1284,13 @@ function classifyError(err: unknown) {
     retryable: isRateLimit || isOverloaded || isNotFound || isAuthError || isModelBadRequest,
     isRateLimit,
     isAuthError,
-    cooldownMs: isRateLimit ? 30_000 : isNotFound || isAuthError ? 60_000 : 12_000,
+    cooldownMs: isRequestTooLarge
+      ? 4_000
+      : isRateLimit
+        ? 30_000
+        : isNotFound || isAuthError
+          ? 60_000
+          : 12_000,
   };
 }
 
@@ -1350,33 +1361,61 @@ function getOrderedCandidates(
 }
 
 function buildOpenAiMessages(
+  provider: OpenAiCompatProvider,
   systemInstruction: string,
   messages: IncomingMessage[],
   includeVision: boolean
 ) {
-  const out: Array<Record<string, unknown>> = [{role: 'system', content: systemInstruction}];
-  const recent = messages.slice(-16);
-  recent.forEach((msg, idx) => {
+  const isGroq = provider === 'groq';
+  const safeSystem = isGroq ? systemInstruction.slice(0, 1200) : systemInstruction;
+  const maxTurns = isGroq ? 6 : 12;
+  const maxTotalChars = isGroq ? 6500 : 32000;
+  const maxSingleMsgChars = isGroq ? 4500 : 12000;
+
+  const recent = messages.slice(-maxTurns);
+  const picked: Array<Record<string, unknown>> = [];
+  let usedChars = safeSystem.length;
+
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const msg = recent[i];
+    const isLatest = i === recent.length - 1;
+    const rawText = msg.content || ' ';
+    const budgetLeft = Math.max(0, maxTotalChars - usedChars);
+
+    if (!isLatest && budgetLeft < 200) {
+      break;
+    }
+
+    const allowedForMsg = isLatest
+      ? Math.min(maxSingleMsgChars, Math.max(400, budgetLeft))
+      : Math.min(maxSingleMsgChars, budgetLeft);
+    const trimmedText =
+      rawText.length > allowedForMsg
+        ? `${rawText.slice(0, allowedForMsg)}\n...[kısaltıldı]`
+        : rawText;
+
     const attachImages =
       includeVision &&
       msg.role === 'user' &&
       Array.isArray(msg.attachments) &&
-      idx >= recent.length - 4 &&
+      i >= recent.length - 4 &&
       msg.attachments.some((a) => a?.data && a?.mimeType?.startsWith('image/'));
     if (attachImages) {
       const parts: Array<Record<string, unknown>> = [];
-      if (msg.content?.trim()) parts.push({type: 'text', text: msg.content});
+      if (trimmedText.trim()) parts.push({type: 'text', text: trimmedText});
       for (const att of msg.attachments ?? []) {
         if (!att?.data || !att?.mimeType?.startsWith('image/')) continue;
         const mime = att.mimeType === 'image/jpg' ? 'image/jpeg' : att.mimeType;
         parts.push({type: 'image_url', image_url: {url: `data:${mime};base64,${att.data}`}});
       }
-      out.push({role: 'user', content: parts});
+      picked.push({role: 'user', content: parts});
     } else {
-      out.push({role: msg.role === 'assistant' ? 'assistant' : 'user', content: msg.content || ' '});
+      picked.push({role: msg.role === 'assistant' ? 'assistant' : 'user', content: trimmedText});
     }
-  });
-  return out;
+    usedChars += trimmedText.length;
+  }
+
+  return [{role: 'system', content: safeSystem}, ...picked.reverse()];
 }
 
 function resolveOpenAiCompatEndpoint(
@@ -1454,9 +1493,17 @@ async function* streamOpenAiCompat(params: {
       signal: controller.signal,
       body: JSON.stringify({
         model: params.model,
-        messages: buildOpenAiMessages(params.systemInstruction, params.messages, params.includeVision),
+        messages: buildOpenAiMessages(
+          params.provider,
+          params.systemInstruction,
+          params.messages,
+          params.includeVision
+        ),
         stream: true,
         temperature: 0.7,
+        ...(params.provider === 'groq'
+          ? {max_tokens: params.model === 'qwen/qwen3.8-27b' ? 900 : 1000}
+          : {}),
       }),
     });
   } finally {
@@ -1621,6 +1668,10 @@ async function generateOpenAiCompatText(params: {
 
   const timeoutMs =
     params.provider === 'groq' || params.provider === 'cerebras' ? 16000 : 25000;
+  const isGroq = params.provider === 'groq';
+  const safeSystem = isGroq ? params.systemInstruction.slice(0, 1500) : params.systemInstruction;
+  const safePrompt = isGroq ? params.userPrompt.slice(0, 9000) : params.userPrompt;
+
   const res = await fetch(url, {
     method: 'POST',
     headers: {
@@ -1632,11 +1683,12 @@ async function generateOpenAiCompatText(params: {
     body: JSON.stringify({
       model: params.model,
       messages: [
-        {role: 'system', content: params.systemInstruction},
-        {role: 'user', content: params.userPrompt},
+        {role: 'system', content: safeSystem},
+        {role: 'user', content: safePrompt},
       ],
       stream: false,
       temperature: 0.65,
+      ...(isGroq ? {max_tokens: params.model === 'qwen/qwen3.8-27b' ? 950 : 1500} : {}),
     }),
   });
   if (!res.ok) {
@@ -2968,39 +3020,19 @@ Kurallar:
 
       const allowedRatios = new Set(['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3']);
       const safeRatio = body.aspectRatio && allowedRatios.has(body.aspectRatio) ? body.aspectRatio : '1:1';
-      const requestedModel = body.model || 'auto';
       const safePrompt = body.prompt.trim().slice(0, 2000);
       const safeStyle = body.stylePreset?.trim().slice(0, 400);
       const finalPrompt = safeStyle
         ? `${safePrompt}. Style: ${safeStyle}. High quality, crisp details, professional composition.`
         : safePrompt;
 
-      const wantsGemini =
-        requestedModel === 'gemini-3.1-flash-lite-image' ||
-        requestedModel === 'gemini-nano-banana-3';
-      let geminiFailReason: string | undefined;
+      const switchedHistory: string[] = [];
+      let lastErrMsg = '';
 
-      if (hasSourceImage || wantsGemini) {
+      // Optional reference-image editing attempts (fail silently into the 4-tier chain below)
+      if (hasSourceImage) {
         const key = env.GEMINI_API_KEY?.trim();
         if (key) {
-          const safeGeminiModel =
-            requestedModel === 'gemini-nano-banana-3'
-              ? 'gemini-nano-banana-3'
-              : 'gemini-3.1-flash-lite-image';
-          const input = hasSourceImage
-            ? [
-                {
-                  type: 'image',
-                  data: cleanBase64(body.sourceImage!.data),
-                  mime_type:
-                    body.sourceImage!.mimeType === 'image/jpg'
-                      ? 'image/jpeg'
-                      : body.sourceImage!.mimeType,
-                },
-                {type: 'text', text: finalPrompt},
-              ]
-            : finalPrompt;
-
           try {
             const gRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
               method: 'POST',
@@ -3010,256 +3042,356 @@ Kurallar:
                 'User-Agent': 'aistudio-build',
               },
               body: JSON.stringify({
-                model: safeGeminiModel,
-                input,
+                model: 'gemini-3.1-flash-lite-image',
+                input: [
+                  {
+                    type: 'image',
+                    data: cleanBase64(body.sourceImage!.data),
+                    mime_type:
+                      body.sourceImage!.mimeType === 'image/jpg'
+                        ? 'image/jpeg'
+                        : body.sourceImage!.mimeType,
+                  },
+                  {type: 'text', text: finalPrompt},
+                ],
                 response_format: {type: 'image', aspect_ratio: safeRatio},
                 store: false,
               }),
             });
-            if (!gRes.ok) {
-              const text = await gRes.text().catch(() => '');
-              const info = classifyError(`${gRes.status} ${text}`);
-              geminiFailReason =
-                info.isRateLimit || info.isAuthError
-                  ? 'Gemini (ücretli/Pro kota)'
-                  : 'Gemini Görsel';
-              if (wantsGemini && !hasSourceImage) {
-                return refundAndJson(
-                  info.isRateLimit || info.isAuthError
-                    ? 'Gemini görsel modelleri yalnızca ücretli/Pro API anahtarında çalışır. Otomatik (FLUX.1 Schnell → Pollinations) motorunu seçebilirsin.'
-                    : `Görsel üretilemedi: ${text.slice(0, 180)}`,
-                  info.status === 429 || info.status === 403 ? info.status : 502
-                );
-              }
-            } else {
+            if (gRes.ok) {
               const data = (await gRes.json()) as {
                 output_image?: {data?: string; mime_type?: string};
               };
-              if (!data.output_image?.data) {
-                geminiFailReason = 'Gemini boş çıktı';
-              } else {
-                const mimeType = data.output_image.mime_type || 'image/png';
+              if (data.output_image?.data) {
                 return binaryImageResponse(
                   base64ToBytes(data.output_image.data),
-                  mimeType,
+                  data.output_image.mime_type || 'image/png',
                   {
-                    model: safeGeminiModel,
-                    modelLabel:
-                      safeGeminiModel === 'gemini-nano-banana-3'
-                        ? 'Nano Banana 3 · Gemini'
-                        : 'Flash Lite · Gemini',
+                    model: 'gemini-3.1-flash-lite-image',
+                    modelLabel: 'Flash Lite · Gemini',
                     aspectRatio: safeRatio,
                   }
                 );
               }
             }
-          } catch {
-            geminiFailReason = 'Gemini Görsel hatası';
-          }
-        } else if (wantsGemini && !hasSourceImage) {
-          return refundAndJson(
-            'Gemini Görsel modeli için ücretli/Pro GEMINI_API_KEY tanımlı değil. Otomatik (FLUX.1 Schnell → Pollinations) seçeneğini kullanabilirsin.',
-            400
-          );
-        } else {
-          geminiFailReason = 'Gemini anahtarı yok';
-        }
-
-        // Reference image fallback to Cloudflare Workers AI @cf/runwayml/stable-diffusion-v1-5-img2img
-        if (hasSourceImage) {
-          const imgBytes = Array.from(base64ToBytes(body.sourceImage!.data));
-          const img2imgPayload = {
-            prompt: finalPrompt,
-            image: imgBytes,
-            strength: 0.65,
-            num_steps: 20,
-          };
-
-          if (env.AI && typeof env.AI.run === 'function') {
-            try {
-              const output = await env.AI.run(
-                '@cf/runwayml/stable-diffusion-v1-5-img2img',
-                img2imgPayload
-              );
-              if (output instanceof ReadableStream || output instanceof ArrayBuffer || output instanceof Uint8Array) {
-                return binaryImageResponse(output as BodyInit, 'image/png', {
-                  model: 'stable-diffusion-v1-5-img2img',
-                  modelLabel: 'SD v1.5 Img2Img · Cloudflare',
-                  aspectRatio: safeRatio,
-                  switchedFrom: geminiFailReason,
-                });
-              }
-              if (output && typeof output === 'object' && typeof (output as {image?: string}).image === 'string') {
-                return binaryImageResponse(
-                  base64ToBytes((output as {image: string}).image),
-                  'image/jpeg',
-                  {
-                    model: 'stable-diffusion-v1-5-img2img',
-                    modelLabel: 'SD v1.5 Img2Img · Cloudflare',
-                    aspectRatio: safeRatio,
-                    switchedFrom: geminiFailReason,
-                  }
-                );
-              }
-              throw new Error('Workers AI img2img boş yanıt döndürdü');
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              const isAccessDenied = msg.includes('403') || msg.toLowerCase().includes('not allowed');
-              return refundAndJson(
-                isAccessDenied
-                  ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
-                  : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
-                isAccessDenied ? 403 : 502
-              );
-            }
-          }
-
-          if (env.CLOUDFLARE_ACCOUNT_ID?.trim() && env.CLOUDFLARE_API_TOKEN?.trim()) {
-            try {
-              const cfRes = await fetch(
-                `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID.trim()}/ai/run/@cf/runwayml/stable-diffusion-v1-5-img2img`,
-                {
-                  method: 'POST',
-                  headers: {
-                    Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN.trim()}`,
-                    'Content-Type': 'application/json',
-                  },
-                  body: JSON.stringify(img2imgPayload),
-                }
-              );
-              if (!cfRes.ok) {
-                const t = await cfRes.text().catch(() => '');
-                throw new Error(`Workers AI HTTP ${cfRes.status}: ${t.slice(0, 120)}`);
-              }
-              const ct = cfRes.headers.get('content-type') || '';
-              if (ct.includes('application/json')) {
-                const j = (await cfRes.json()) as {result?: {image?: string}; image?: string};
-                const b64 = j.result?.image || j.image;
-                if (!b64) throw new Error('Workers AI boş görsel döndürdü');
-                return binaryImageResponse(base64ToBytes(b64), 'image/jpeg', {
-                  model: 'stable-diffusion-v1-5-img2img',
-                  modelLabel: 'SD v1.5 Img2Img · Cloudflare',
-                  aspectRatio: safeRatio,
-                  switchedFrom: geminiFailReason,
-                });
-              }
-              if (!cfRes.body) throw new Error('Workers AI boş akış');
-              return binaryImageResponse(
-                cfRes.body,
-                ct.startsWith('image/') ? ct.split(';')[0] : 'image/png',
-                {
-                  model: 'stable-diffusion-v1-5-img2img',
-                  modelLabel: 'SD v1.5 Img2Img · Cloudflare',
-                  aspectRatio: safeRatio,
-                  switchedFrom: geminiFailReason,
-                }
-              );
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              const isAccessDenied = msg.includes('403') || msg.toLowerCase().includes('not allowed');
-              return refundAndJson(
-                isAccessDenied
-                  ? 'Referans görsel düzenleme için ücretli/Pro GEMINI_API_KEY veya bu model için yetkili Cloudflare Workers AI hesabı gerekiyor. Sıfırdan görsel üretmek için kaynak görseli kaldırabilirsin.'
-                  : `Referans görsel düzenleme başarısız (${geminiFailReason ? `${geminiFailReason} → ` : ''}Workers AI): ${msg.slice(0, 140)}`,
-                isAccessDenied ? 403 : 502
-              );
-            }
-          }
-
-          return refundAndJson(
-            'Referans görsel düzenleme ücretsiz Gemini anahtarında kapalıdır; ücretli/Pro GEMINI_API_KEY veya Cloudflare Workers AI (AI binding / API token) gerekiyor.',
-            429
-          );
-        }
-      }
-
-      let switchedFrom: string | undefined;
-      let lastErrMsg = '';
-
-      // Primary: Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)
-      if (requestedModel !== 'pollinations') {
-        if (env.AI && typeof env.AI.run === 'function') {
-          try {
-            const output = await env.AI.run('@cf/black-forest-labs/flux-1-schnell', {
-              prompt: finalPrompt,
-              steps: 4,
-            });
-            if (output instanceof ReadableStream || output instanceof ArrayBuffer || output instanceof Uint8Array) {
-              return binaryImageResponse(output as BodyInit, 'image/png', {
-                model: 'flux-1-schnell',
-                modelLabel: 'FLUX.1 Schnell · Cloudflare',
-                aspectRatio: safeRatio,
-              });
-            }
-            if (output && typeof output === 'object') {
-              const maybeImg = (output as {image?: string}).image;
-              if (typeof maybeImg === 'string' && maybeImg.length > 0) {
-                return binaryImageResponse(base64ToBytes(maybeImg), 'image/jpeg', {
-                  model: 'flux-1-schnell',
-                  modelLabel: 'FLUX.1 Schnell · Cloudflare',
-                  aspectRatio: safeRatio,
-                });
-              }
-            }
-            throw new Error('Workers AI binding boş yanıt döndürdü');
           } catch (err) {
             lastErrMsg = err instanceof Error ? err.message : String(err);
-            switchedFrom = 'FLUX.1 Schnell';
+            switchedHistory.push('Gemini Görsel');
+            console.warn('[Image] Gemini img2img başarısız, CF img2img deneniyor:', err);
+          }
+        }
+
+        const imgBytes = Array.from(base64ToBytes(body.sourceImage!.data));
+        const img2imgPayload = {
+          prompt: finalPrompt,
+          image: imgBytes,
+          strength: 0.65,
+          num_steps: 20,
+        };
+
+        if (env.AI && typeof env.AI.run === 'function') {
+          try {
+            const output = await env.AI.run(
+              '@cf/runwayml/stable-diffusion-v1-5-img2img',
+              img2imgPayload
+            );
+            if (
+              output instanceof ReadableStream ||
+              output instanceof ArrayBuffer ||
+              output instanceof Uint8Array
+            ) {
+              return binaryImageResponse(output as BodyInit, 'image/png', {
+                model: 'stable-diffusion-v1-5-img2img',
+                modelLabel: 'SD v1.5 Img2Img · Cloudflare',
+                aspectRatio: safeRatio,
+                switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+              });
+            }
+            if (
+              output &&
+              typeof output === 'object' &&
+              typeof (output as {image?: string}).image === 'string'
+            ) {
+              return binaryImageResponse(
+                base64ToBytes((output as {image: string}).image),
+                'image/jpeg',
+                {
+                  model: 'stable-diffusion-v1-5-img2img',
+                  modelLabel: 'SD v1.5 Img2Img · Cloudflare',
+                  aspectRatio: safeRatio,
+                  switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+                }
+              );
+            }
+          } catch (err) {
+            lastErrMsg = err instanceof Error ? err.message : String(err);
+            switchedHistory.push('CF Img2Img');
+            console.warn('[Image] CF img2img başarısız, otomatik zincire geçiliyor:', err);
           }
         } else if (env.CLOUDFLARE_ACCOUNT_ID?.trim() && env.CLOUDFLARE_API_TOKEN?.trim()) {
           try {
             const cfRes = await fetch(
-              `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID.trim()}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+              `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID.trim()}/ai/run/@cf/runwayml/stable-diffusion-v1-5-img2img`,
               {
                 method: 'POST',
                 headers: {
                   Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN.trim()}`,
                   'Content-Type': 'application/json',
                 },
-                body: JSON.stringify({prompt: finalPrompt, steps: 4}),
+                body: JSON.stringify(img2imgPayload),
               }
             );
-            if (!cfRes.ok) {
-              const t = await cfRes.text().catch(() => '');
-              throw new Error(`Workers AI HTTP ${cfRes.status}: ${t.slice(0, 120)}`);
-            }
-            const ct = cfRes.headers.get('content-type') || '';
-            if (ct.includes('application/json')) {
-              const j = (await cfRes.json()) as {result?: {image?: string}; image?: string};
-              const b64 = j.result?.image || j.image;
-              if (!b64) throw new Error('Workers AI boş görsel döndürdü');
-              return binaryImageResponse(base64ToBytes(b64), 'image/jpeg', {
-                model: 'flux-1-schnell',
-                modelLabel: 'FLUX.1 Schnell · Cloudflare',
-                aspectRatio: safeRatio,
-              });
-            }
-            if (!cfRes.body) throw new Error('Workers AI boş görsel döndürdü');
-            return binaryImageResponse(
-              cfRes.body,
-              ct.startsWith('image/') ? ct.split(';')[0] : 'image/png',
-              {
-                model: 'flux-1-schnell',
-                modelLabel: 'FLUX.1 Schnell · Cloudflare',
-                aspectRatio: safeRatio,
+            if (cfRes.ok) {
+              const ct = cfRes.headers.get('content-type') || '';
+              if (ct.includes('application/json')) {
+                const j = (await cfRes.json()) as {result?: {image?: string}; image?: string};
+                const b64 = j.result?.image || j.image;
+                if (b64) {
+                  return binaryImageResponse(base64ToBytes(b64), 'image/jpeg', {
+                    model: 'stable-diffusion-v1-5-img2img',
+                    modelLabel: 'SD v1.5 Img2Img · Cloudflare',
+                    aspectRatio: safeRatio,
+                    switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+                  });
+                }
+              } else if (cfRes.body) {
+                return binaryImageResponse(
+                  cfRes.body,
+                  ct.startsWith('image/') ? ct.split(';')[0] : 'image/png',
+                  {
+                    model: 'stable-diffusion-v1-5-img2img',
+                    modelLabel: 'SD v1.5 Img2Img · Cloudflare',
+                    aspectRatio: safeRatio,
+                    switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+                  }
+                );
               }
-            );
+            }
           } catch (err) {
             lastErrMsg = err instanceof Error ? err.message : String(err);
-            switchedFrom = 'FLUX.1 Schnell';
+            switchedHistory.push('CF Img2Img');
+            console.warn('[Image] CF img2img REST başarısız, otomatik zincire geçiliyor:', err);
           }
-        } else if (requestedModel === 'flux-1-schnell') {
-          switchedFrom = 'FLUX.1 Schnell (binding/anahtar yok)';
         }
       }
 
-      // Fallback: Pollinations.ai proxied directly as binary stream (zero Base64 RAM overhead)
+      // Suppress unused helper warning cleanly
+      void ratioToDims;
+
+      // Tier 1: NVIDIA NIM API (flux-3-image-klein -> flux.1-dev)
+      const nvidiaKey = env.NVIDIA_API_KEY?.trim();
+      if (nvidiaKey) {
+        const nvidiaModels: Array<{id: string; label: string}> = [
+          {id: 'black-forest-labs/flux-3-image-klein', label: 'FLUX 3 Image Klein · NVIDIA'},
+          {id: 'black-forest-labs/flux.1-dev', label: 'FLUX.1 Dev · NVIDIA'},
+        ];
+        for (let i = 0; i < nvidiaModels.length; i++) {
+          const nm = nvidiaModels[i];
+          const isLast = i === nvidiaModels.length - 1;
+          try {
+            const nRes = await fetch(`https://ai.api.nvidia.com/v1/genai/${nm.id}`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${nvidiaKey}`,
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+              },
+              signal: AbortSignal.timeout(30000),
+              body: JSON.stringify({
+                prompt: finalPrompt,
+                width: 1024,
+                height: 1024,
+                steps: 25,
+                seed: 0,
+              }),
+            });
+            if (
+              nRes.status === 404 ||
+              nRes.status === 402 ||
+              nRes.status === 403 ||
+              nRes.status === 429
+            ) {
+              switchedHistory.push(nm.label);
+              const skipRemaining =
+                nRes.status === 402 || nRes.status === 403 || nRes.status === 429 || isLast;
+              if (skipRemaining) {
+                console.info(
+                  'NVIDIA NIM ücretsiz endpoint şu an aktif değil, Cloudflare motoruna geçiliyor'
+                );
+                break;
+              }
+              continue;
+            }
+            if (!nRes.ok) {
+              const t = await nRes.text().catch(() => '');
+              throw new Error(`NVIDIA NIM (${nm.id}) HTTP ${nRes.status}: ${t.slice(0, 120)}`);
+            }
+            const ct = (nRes.headers.get('content-type') || '').toLowerCase();
+            if (ct.startsWith('image/') && nRes.body) {
+              return binaryImageResponse(nRes.body, ct.split(';')[0], {
+                model: nm.id,
+                modelLabel: nm.label,
+                aspectRatio: safeRatio,
+                switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+              });
+            }
+            const data = (await nRes.json()) as {
+              artifacts?: Array<{base64?: string}>;
+              image?: string;
+              result?: {image?: string};
+            };
+            const b64 = data.artifacts?.[0]?.base64 || data.image || data.result?.image;
+            if (!b64) throw new Error(`NVIDIA NIM (${nm.id}) boş görsel verisi döndürdü`);
+            return binaryImageResponse(base64ToBytes(b64), 'image/jpeg', {
+              model: nm.id,
+              modelLabel: nm.label,
+              aspectRatio: safeRatio,
+              switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+            });
+          } catch (err) {
+            lastErrMsg = err instanceof Error ? err.message : String(err);
+            switchedHistory.push(nm.label);
+            console.warn(`[Image] ${nm.label} başarısız, sonraki motora geçiliyor:`, err);
+          }
+        }
+      } else {
+        console.info('NVIDIA NIM ücretsiz endpoint şu an aktif değil, Cloudflare motoruna geçiliyor');
+      }
+
+      // Tier 2: Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell, steps: 4)
+      if (env.AI && typeof env.AI.run === 'function') {
+        try {
+          const output = await env.AI.run('@cf/black-forest-labs/flux-1-schnell', {
+            prompt: finalPrompt,
+            steps: 4,
+          });
+          if (
+            output instanceof ReadableStream ||
+            output instanceof ArrayBuffer ||
+            output instanceof Uint8Array
+          ) {
+            return binaryImageResponse(output as BodyInit, 'image/png', {
+              model: 'flux-1-schnell',
+              modelLabel: 'FLUX.1 Schnell · Cloudflare',
+              aspectRatio: safeRatio,
+              switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+            });
+          }
+          if (output && typeof output === 'object') {
+            const maybeImg = (output as {image?: string}).image;
+            if (typeof maybeImg === 'string' && maybeImg.length > 0) {
+              return binaryImageResponse(base64ToBytes(maybeImg), 'image/jpeg', {
+                model: 'flux-1-schnell',
+                modelLabel: 'FLUX.1 Schnell · Cloudflare',
+                aspectRatio: safeRatio,
+                switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+              });
+            }
+          }
+          throw new Error('Workers AI binding boş yanıt döndürdü');
+        } catch (err) {
+          lastErrMsg = err instanceof Error ? err.message : String(err);
+          switchedHistory.push('FLUX.1 Schnell · Cloudflare');
+          console.warn('[Image] Cloudflare Workers AI binding başarısız, Hugging Face motoruna geçiliyor:', err);
+        }
+      } else if (env.CLOUDFLARE_ACCOUNT_ID?.trim() && env.CLOUDFLARE_API_TOKEN?.trim()) {
+        try {
+          const cfRes = await fetch(
+            `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID.trim()}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN.trim()}`,
+                'Content-Type': 'application/json',
+              },
+              signal: AbortSignal.timeout(30000),
+              body: JSON.stringify({prompt: finalPrompt, steps: 4}),
+            }
+          );
+          if (!cfRes.ok) {
+            const t = await cfRes.text().catch(() => '');
+            throw new Error(`Workers AI HTTP ${cfRes.status}: ${t.slice(0, 120)}`);
+          }
+          const ct = cfRes.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const j = (await cfRes.json()) as {result?: {image?: string}; image?: string};
+            const b64 = j.result?.image || j.image;
+            if (!b64) throw new Error('Workers AI boş görsel döndürdü');
+            return binaryImageResponse(base64ToBytes(b64), 'image/jpeg', {
+              model: 'flux-1-schnell',
+              modelLabel: 'FLUX.1 Schnell · Cloudflare',
+              aspectRatio: safeRatio,
+              switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+            });
+          }
+          if (!cfRes.body) throw new Error('Workers AI boş görsel döndürdü');
+          return binaryImageResponse(
+            cfRes.body,
+            ct.startsWith('image/') ? ct.split(';')[0] : 'image/png',
+            {
+              model: 'flux-1-schnell',
+              modelLabel: 'FLUX.1 Schnell · Cloudflare',
+              aspectRatio: safeRatio,
+              switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+            }
+          );
+        } catch (err) {
+          lastErrMsg = err instanceof Error ? err.message : String(err);
+          switchedHistory.push('FLUX.1 Schnell · Cloudflare');
+          console.warn('[Image] Cloudflare Workers AI REST başarısız, Hugging Face motoruna geçiliyor:', err);
+        }
+      } else {
+        console.warn('[Image] Cloudflare Workers AI anahtarı eksik, Hugging Face motoruna geçiliyor.');
+      }
+
+      // Tier 3: Hugging Face Inference API (black-forest-labs/FLUX.1-schnell)
+      const hfToken = env.HF_TOKEN?.trim();
+      if (hfToken) {
+        try {
+          const hfRes = await fetch(
+            'https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${hfToken}`,
+                'Content-Type': 'application/json',
+                Accept: 'image/*',
+              },
+              signal: AbortSignal.timeout(30000),
+              body: JSON.stringify({inputs: finalPrompt}),
+            }
+          );
+          if (!hfRes.ok || !hfRes.body) {
+            const t = await hfRes.text().catch(() => '');
+            throw new Error(`Hugging Face HTTP ${hfRes.status}: ${t.slice(0, 120)}`);
+          }
+          const hfMime = (hfRes.headers.get('content-type') || 'image/jpeg')
+            .split(';')[0]
+            .toLowerCase();
+          if (!hfMime.startsWith('image/')) {
+            throw new Error(`Hugging Face geçersiz içerik döndürdü (${hfMime})`);
+          }
+          return binaryImageResponse(hfRes.body, hfMime, {
+            model: 'hf-flux-1-schnell',
+            modelLabel: 'FLUX.1 Schnell · Hugging Face',
+            aspectRatio: safeRatio,
+            switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
+          });
+        } catch (err) {
+          lastErrMsg = err instanceof Error ? err.message : String(err);
+          switchedHistory.push('FLUX.1 Schnell · Hugging Face');
+          console.warn('[Image] Hugging Face başarısız, Pollinations.ai motoruna geçiliyor:', err);
+        }
+      } else {
+        console.warn('[Image] HF_TOKEN tanımlı değil, Pollinations.ai motoruna geçiliyor.');
+      }
+
+      // Tier 4: Pollinations.ai (no account, no API key — binary stream)
       try {
-        const {width, height} = ratioToDims(safeRatio);
-        const seed = Math.floor(Math.random() * 1_000_000_000);
+        const seed = Math.floor(Math.random() * 1_000_000);
         const pUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
           finalPrompt
-        )}?width=${width}&height=${height}&nologo=true&enhance=true&seed=${seed}`;
+        )}?width=768&height=768&nologo=true&seed=${seed}`;
         const pRes = await fetch(pUrl, {
           method: 'GET',
           headers: {Accept: 'image/*'},
@@ -3276,7 +3408,7 @@ Kurallar:
           model: 'pollinations',
           modelLabel: 'Pollinations.ai',
           aspectRatio: safeRatio,
-          switchedFrom,
+          switchedFrom: switchedHistory.length ? switchedHistory.join(' → ') : undefined,
         });
       } catch (err) {
         const pMsg = err instanceof Error ? err.message : String(err);

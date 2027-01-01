@@ -426,6 +426,9 @@ export function classifyError(err: unknown): {
           : 500;
 
   const lower = raw.toLowerCase();
+  const isRequestTooLarge =
+    lower.includes('request too large') ||
+    (lower.includes('tokens per minute') && lower.includes('requested'));
   const isRateLimit =
     status === 429 ||
     lower.includes('resource_exhausted') ||
@@ -461,13 +464,15 @@ export function classifyError(err: unknown): {
     lower.includes('fetch failed');
 
   const retryable = isRateLimit || isOverloaded || isNotFound || isAuthError || isModelBadRequest;
-  const cooldownMs = isRateLimit
-    ? 30_000
-    : isNotFound || isAuthError
-      ? 60_000
-      : isOverloaded || isModelBadRequest
-        ? 12_000
-        : 0;
+  const cooldownMs = isRequestTooLarge
+    ? 4_000
+    : isRateLimit
+      ? 30_000
+      : isNotFound || isAuthError
+        ? 60_000
+        : isOverloaded || isModelBadRequest
+          ? 12_000
+          : 0;
 
   return {
     status,
